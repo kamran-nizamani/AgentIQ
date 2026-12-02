@@ -47,10 +47,50 @@ function attributes(tag: string): Record<string, string> {
   return result;
 }
 
-function parseJUnit(xml: string): ParsedTestReport {
-  if (!/<(?:testsuite|testsuites)\b/i.test(xml)) throw new Error("Input does not look like JUnit XML.");
+/** Remove CDATA sections and comments so log text inside them is never mistaken for markup. Linear time. */
+function stripNonMarkup(xml: string): string {
+  const out: string[] = [];
+  let cursor = 0;
+  while (cursor < xml.length) {
+    const cdata = xml.indexOf("<![CDATA[", cursor);
+    const comment = xml.indexOf("<!--", cursor);
+    const starts = [cdata, comment].filter((index) => index >= 0);
+    if (!starts.length) { out.push(xml.slice(cursor)); break; }
+    const start = Math.min(...starts);
+    out.push(xml.slice(cursor, start));
+    const closer = start === cdata ? "]]>" : "-->";
+    const end = xml.indexOf(closer, start);
+    if (end < 0) break; // unterminated section: drop the remainder
+    cursor = end + closer.length;
+  }
+  return out.join("");
+}
+
+/** Split out <testcase> elements with a single linear pass (no backtracking on malformed input). */
+function extractTestcases(xml: string): string[] {
+  const cases: string[] = [];
+  const token = /<testcase\b[^<>]*>|<\/testcase\s*>/gi;
+  let openStart = -1;
+  for (let match = token.exec(xml); match; match = token.exec(xml)) {
+    const text = match[0];
+    const isClose = text.startsWith("</");
+    if (isClose) {
+      if (openStart >= 0) { cases.push(xml.slice(openStart, match.index + text.length)); openStart = -1; }
+      continue;
+    }
+    if (openStart >= 0) cases.push(xml.slice(openStart, match.index)); // previous case was never closed
+    if (text.endsWith("/>")) { cases.push(text); openStart = -1; }
+    else openStart = match.index;
+  }
+  if (openStart >= 0) cases.push(xml.slice(openStart));
+  return cases;
+}
+
+function parseJUnit(rawXml: string): ParsedTestReport {
+  if (!/<(?:testsuite|testsuites)\b/i.test(rawXml)) throw new Error("Input does not look like JUnit XML.");
+  const xml = stripNonMarkup(rawXml);
   const warnings: string[] = [];
-  const cases = [...xml.matchAll(/<testcase\b[^>]*\/>|<testcase\b[^>]*>[\s\S]*?<\/testcase\s*>/gi)];
+  const cases = extractTestcases(xml).map((text) => [text]);
   let passed = 0;
   let failed = 0;
   let skipped = 0;

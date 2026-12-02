@@ -53,7 +53,16 @@ function parsePytest(log: string): ParsedTestSummary | null {
   return { framework: "pytest", total, passed, failed, skipped, durationMs: seconds ? Math.round(seconds * 1000) : undefined };
 }
 
+const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+const GITHUB_LOG_TIMESTAMP = /^﻿?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ?/;
+
+/** GitHub Actions prefixes every log line with a timestamp, and test runners colour output under CI. */
+function cleanLog(log: string): string {
+  return log.replace(ANSI, "").split(/\r?\n/).map((line) => line.replace(GITHUB_LOG_TIMESTAMP, "")).join("\n");
+}
+
 /** Parse only explicit, conventional test-run summaries; return null when the log is ambiguous. */
-export function parseTestLogSummary(log: string): ParsedTestSummary | null {
+export function parseTestLogSummary(rawLog: string): ParsedTestSummary | null {
+  const log = cleanLog(rawLog);
   return parsePytest(log) || parseVitest(log) || parseJest(log);
 }

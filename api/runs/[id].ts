@@ -14,7 +14,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   try {
     const url = new URL(req.url || "/", "https://agentiq.local");
     const segments = url.pathname.split("/").filter(Boolean);
-    const runId = decodeURIComponent(segments[segments.length - 1] || "");
+    let runId: string;
+    try { runId = decodeURIComponent(segments[segments.length - 1] || ""); }
+    catch { throw new GitHubLiveError("Run ID is not valid URL encoding.", 400); }
     const data = await getLiveRun(runId);
     res.statusCode = 200;
     res.end(JSON.stringify({ data }));
