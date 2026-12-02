@@ -174,7 +174,8 @@ async function inspect(input: string) {
   const maintenanceScore = repo.archived ? 0 : pushAge === null ? null : pushAge <= 30 ? 100 : pushAge <= 90 ? 80 : pushAge <= 180 ? 60 : 30;
   const ciScore = successRate;
   const securityScore = alertsResult.available ? Math.max(0, 100 - (alertsResult.value || []).length * 15) : null;
-  const docsScore = readme || license || tests ? ((readme ? 40 : 0) + (license ? 35 : 0) + (tests ? 25 : 0)) : null;
+  // When the root listing was readable, a missing README/license/tests folder is a real 0, not "unknown".
+  const docsScore = contentsResult.available || readme || license || tests ? ((readme ? 40 : 0) + (license ? 35 : 0) + (tests ? 25 : 0)) : null;
   const stalePulls = pullReviews.filter((pr) => (ageDays(pr.updatedAt) ?? 0) > 30).length;
   const prScore = pullsResult.available ? (pullReviews.length === 0 ? 100 : Math.max(25, 100 - stalePulls * 15)) : null;
   const components = [

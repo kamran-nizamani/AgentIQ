@@ -104,7 +104,7 @@ async function githubGet<T>(path: string): Promise<T> {
     "User-Agent": "AgentIQ",
   };
   if (token) headers.Authorization = "Bearer " + token;
-  const response = await fetch("https://api.github.com" + path, { headers, cache: "no-store" });
+  const response = await fetch("https://api.github.com" + path, { headers, cache: "no-store", signal: AbortSignal.timeout(15_000) });
   if (!response.ok) {
     if (response.status === 404) {
       throw new GitHubLiveError("GitHub could not find the repository or Actions run. Confirm the repository is public or configure GITHUB_TOKEN for private repositories.", 502);
@@ -125,7 +125,7 @@ async function githubGetText(path: string): Promise<string> {
     "User-Agent": "AgentIQ",
   };
   if (token) headers.Authorization = "Bearer " + token;
-  const response = await fetch("https://api.github.com" + path, { headers, cache: "no-store", redirect: "follow" });
+  const response = await fetch("https://api.github.com" + path, { headers, cache: "no-store", redirect: "follow", signal: AbortSignal.timeout(20_000) });
   if (!response.ok) throw new GitHubLiveError("GitHub job logs are unavailable (HTTP " + response.status + ").", 502);
   const declaredLength = Number(response.headers.get("content-length") || 0);
   if (declaredLength > 10_000_000) throw new GitHubLiveError("GitHub job log archive exceeds the 10 MB limit.", 502);
@@ -261,7 +261,13 @@ export async function listLiveRuns(options: { limit: number; offset: number }): 
   const page = Math.floor(options.offset / 100) + 1;
   const withinPageOffset = options.offset % 100;
   const payload = await githubGet<GitHubRunsResponse>("/repos/" + repository + "/actions/runs?per_page=100&page=" + page);
-  const pageSummaries = payload.workflow_runs.map((raw) => {
+  let pageRuns = payload.workflow_runs;
+  // A requested window can straddle GitHub's 100-item page boundary; fetch the next page so it is not silently short.
+  if (withinPageOffset + options.limit > pageRuns.length && pageRuns.length === 100 && (page * 100) < payload.total_count) {
+    const next = await githubGet<GitHubRunsResponse>("/repos/" + repository + "/actions/runs?per_page=100&page=" + (page + 1));
+    pageRuns = [...pageRuns, ...next.workflow_runs];
+  }
+  const pageSummaries = pageRuns.map((raw) => {
     const normalized = normalizeWorkflowRun(repository, raw);
     const { evidence: _evidence, evaluation: _evaluation, ...summary } = normalized;
     return summary;
@@ -363,7 +369,7 @@ async function collectArtifactTestEvidence(repository: string, raw: GitHubRunApi
     const token = process.env.GITHUB_TOKEN;
     const headers: Record<string, string> = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "AgentIQ" };
     if (token) headers.Authorization = "Bearer " + token;
-    const response = await fetch("https://api.github.com" + base + "/actions/artifacts/" + artifact.id + "/zip", { headers, cache: "no-store", redirect: "follow" });
+    const response = await fetch("https://api.github.com" + base + "/actions/artifacts/" + artifact.id + "/zip", { headers, cache: "no-store", redirect: "follow", signal: AbortSignal.timeout(20_000) });
     if (!response.ok) throw new GitHubLiveError("GitHub could not download the evidence artifact (HTTP " + response.status + ").", response.status === 403 ? 502 : 502);
     const archive = new Uint8Array(await response.arrayBuffer());
     if (archive.byteLength > 10_000_000) return { status: "rejected", errors: ["Downloaded evidence artifact exceeds the 10 MB limit."], collectorRunId: String(collector.id), repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
