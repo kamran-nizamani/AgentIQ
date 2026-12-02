@@ -22,6 +22,6 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     res.end(JSON.stringify({ data }));
   } catch (error) {
     res.statusCode = error instanceof GitHubLiveError ? error.statusCode : 502;
-    res.end(JSON.stringify({ error: { code: error instanceof GitHubLiveError ? "GITHUB_LIVE_ERROR" : "INTERNAL_ERROR", message: error instanceof Error ? error.message : "Unable to load run details." } }));
+    res.end(JSON.stringify({ error: { code: error instanceof GitHubLiveError ? "GITHUB_LIVE_ERROR" : "INTERNAL_ERROR", message: error instanceof GitHubLiveError ? error.message : "Unable to load run details." } }));
   }
 }

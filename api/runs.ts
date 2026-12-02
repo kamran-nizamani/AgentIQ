@@ -11,6 +11,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 
 function boundedInteger(value: string | null, fallback: number, min: number, max: number): number {
   if (value === null || value.trim() === "") return fallback;
+  if (!/^\d{1,9}$/.test(value.trim())) throw new GitHubLiveError("Query parameters must be valid integers.", 400);
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed < min || parsed > max) throw new GitHubLiveError("Query parameters must be valid integers.", 400);
   return parsed;
@@ -30,6 +31,6 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     sendJson(res, 200, result);
   } catch (error) {
     const status = error instanceof GitHubLiveError ? error.statusCode : 502;
-    sendJson(res, status, { error: { code: error instanceof GitHubLiveError ? "GITHUB_LIVE_ERROR" : "INTERNAL_ERROR", message: error instanceof Error ? error.message : "Unable to load GitHub Actions runs." } });
+    sendJson(res, status, { error: { code: error instanceof GitHubLiveError ? "GITHUB_LIVE_ERROR" : "INTERNAL_ERROR", message: error instanceof GitHubLiveError ? error.message : "Unable to load GitHub Actions runs." } });
   }
 }

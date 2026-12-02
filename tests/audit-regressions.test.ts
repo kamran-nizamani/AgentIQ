@@ -95,3 +95,43 @@ describe("API behaviour (audit regressions; GitHub is mocked)", () => {
     expect(res.statusCode).toBe(400);
   });
 });
+
+describe("API hardening (audit regressions; GitHub is mocked)", () => {
+  afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
+  const call = async (handler: (q: IncomingMessage, s: ServerResponse) => unknown, method: string, url: string, body?: unknown) => {
+    const { Readable } = await import("node:stream");
+    const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), { method, url, headers: {} });
+    const res = capture();
+    await handler(req as unknown as IncomingMessage, res as unknown as ServerResponse);
+    return res;
+  };
+  it("retries anonymously when the server GitHub token is rejected with 401", async () => {
+    vi.stubEnv("GITHUB_TOKEN", "bad-token");
+    const fetchMock = vi.fn(async (_i: RequestInfo | URL, init?: RequestInit) => {
+      const auth = (init?.headers as Record<string, string>)?.Authorization;
+      return auth ? J({ message: "Bad credentials" }, 401) : J({ message: "Not Found" }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const res = await call(intelligence, "GET", "/api/intelligence?repo=o/r");
+    expect(JSON.parse(res.body).data[0].error.code).toBe("NOT_FOUND"); // reached GitHub anonymously, not INSPECTION_FAILED
+  });
+  it("returns 429 with Retry-After when every repository is rate limited", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => J({ message: "rate" }, 429)));
+    const res = await call(intelligence, "GET", "/api/intelligence?repo=o/r");
+    expect(res.statusCode).toBe(429);
+    expect(res.headers["Retry-After"]).toBe("60");
+  });
+  it("rejects non-decimal query integers and does not leak internal error text", async () => {
+    const { default: runs } = await import("../api/runs.js");
+    for (const q of ["limit=0x10", "limit=1e1", "limit=1.0"]) expect((await call(runs, "GET", "/api/runs?" + q)).statusCode).toBe(400);
+    vi.stubGlobal("fetch", vi.fn(async () => J({ total_count: 1, workflow_runs: [null] })));
+    const res = await call(runs, "GET", "/api/runs?limit=5");
+    expect(res.body).not.toMatch(/Cannot read properties/);
+  });
+  it("benchmarks: malformed records give a generic 400 without JS error text", async () => {
+    const { default: benchmarks } = await import("../api/benchmarks.js");
+    const res = await call(benchmarks, "POST", "/api/benchmarks", { runs: [{ evaluation: {} }] });
+    expect(res.statusCode).toBe(400);
+    expect(res.body).not.toMatch(/reading '/);
+  });
+});
