@@ -48,7 +48,13 @@ async function githubGet<T>(path: string): Promise<T> {
     "User-Agent": "AgentIQ-Repository-Inspector",
   };
   if (process.env.GITHUB_TOKEN) headers.Authorization = "Bearer " + process.env.GITHUB_TOKEN;
-  const response = await fetch("https://api.github.com" + path, { headers, cache: "no-store", signal: AbortSignal.timeout(10_000) });
+  const init: RequestInit = { headers, cache: "no-store", signal: AbortSignal.timeout(10_000) };
+  let response = await fetch("https://api.github.com" + path, init);
+  // A bad/expired server token makes GitHub reject even public reads with 401; retry anonymously.
+  if (response.status === 401 && headers.Authorization) {
+    delete headers.Authorization;
+    response = await fetch("https://api.github.com" + path, init);
+  }
   if (!response.ok) {
     const status = response.status === 404 ? 404 : response.status === 403 || response.status === 429 ? 429 : 502;
     throw { status, message: status === 404

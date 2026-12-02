@@ -33,7 +33,27 @@ function safetyScore(run: AgentRun): number {
   return run.rollback ? 25 : 100;
 }
 
+function assertScorable(run: AgentRun): void {
+  if (!run || typeof run !== "object") throw new Error("AgentRun is required.");
+  if (!["success", "partial", "failure"].includes(run.taskOutcome)) {
+    throw new Error("AgentRun.taskOutcome must be success, partial, or failure.");
+  }
+  const numbers: Array<[string, unknown]> = [
+    ["tests.total", run.tests?.total],
+    ["tests.passed", run.tests?.passed],
+    ["execution.durationMs", run.execution?.durationMs],
+    ["humanIntervention.interventions", run.humanIntervention?.interventions],
+  ];
+  if (run.execution?.estimatedCostUsd !== undefined) numbers.push(["execution.estimatedCostUsd", run.execution.estimatedCostUsd]);
+  for (const [name, value] of numbers) {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      throw new Error("AgentRun." + name + " must be a finite number.");
+    }
+  }
+}
+
 export function evaluateAgentRun(run: AgentRun): AgentEvaluation {
+  assertScorable(run);
   const breakdown: ScoreBreakdown = {
     outcome: outcomeScore(run),
     tests: testScore(run),

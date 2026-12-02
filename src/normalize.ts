@@ -5,9 +5,12 @@ const asNumber=(value:unknown,fallback=0)=>typeof value==="number"&&Number.isFin
 const dataOf=(value:unknown)=>value&&typeof value==="object"?value as Record<string,unknown>:{};
 
 export function evidenceBundleToAgentRun(bundle:EvidenceBundle):AgentRun {
-  const workflow=bundle.evidence.find(e=>e.kind==="workflow-run");
-  const tests=bundle.evidence.filter(e=>e.kind==="test-suite").map(e=>dataOf(e.data));
-  const diffs=bundle.evidence.filter(e=>e.kind==="diff").map(e=>dataOf(e.data));
+  // Duplicate evidence IDs describe the same fact; count each only once.
+  const seen=new Set<string>();
+  const unique=bundle.evidence.filter(e=>{ if(seen.has(e.id)) return false; seen.add(e.id); return true; });
+  const workflow=unique.find(e=>e.kind==="workflow-run");
+  const tests=unique.filter(e=>e.kind==="test-suite").map(e=>dataOf(e.data));
+  const diffs=unique.filter(e=>e.kind==="diff").map(e=>dataOf(e.data));
   if(!workflow) throw new Error("Cannot create AgentRun: workflow-run evidence is missing.");
 
   const wd=dataOf(workflow.data);
@@ -22,7 +25,8 @@ export function evidenceBundleToAgentRun(bundle:EvidenceBundle):AgentRun {
 
   const start=String(wd.startedAt??workflow.timestamp);
   const end=String(wd.completedAt??workflow.timestamp);
-  const durationMs=Math.max(0,Date.parse(end)-Date.parse(start));
+  const rawDuration=Date.parse(end)-Date.parse(start);
+  const durationMs=Number.isFinite(rawDuration)?Math.max(0,rawDuration):0;
 
   return {
     id:workflow.provenance.sourceId,

@@ -44,7 +44,13 @@ async function github<T>(path: string): Promise<T> {
     "User-Agent": "AgentIQ-Engineering-Intelligence",
   };
   if (process.env.GITHUB_TOKEN) headers.Authorization = "Bearer " + process.env.GITHUB_TOKEN;
-  const response = await fetch("https://api.github.com" + path, { headers, cache: "no-store", signal: AbortSignal.timeout(10_000) });
+  const init: RequestInit = { headers, cache: "no-store", signal: AbortSignal.timeout(10_000) };
+  let response = await fetch("https://api.github.com" + path, init);
+  // A bad/expired server token makes GitHub reject even public reads with 401; retry anonymously.
+  if (response.status === 401 && headers.Authorization) {
+    delete headers.Authorization;
+    response = await fetch("https://api.github.com" + path, init);
+  }
   if (!response.ok) {
     const error: Failure = {
       status: response.status === 404 ? 404 : response.status === 403 || response.status === 429 ? 429 : 502,
@@ -174,7 +180,8 @@ async function inspect(input: string) {
   const maintenanceScore = repo.archived ? 0 : pushAge === null ? null : pushAge <= 30 ? 100 : pushAge <= 90 ? 80 : pushAge <= 180 ? 60 : 30;
   const ciScore = successRate;
   const securityScore = alertsResult.available ? Math.max(0, 100 - (alertsResult.value || []).length * 15) : null;
-  const docsScore = readme || license || tests ? ((readme ? 40 : 0) + (license ? 35 : 0) + (tests ? 25 : 0)) : null;
+  // When the root listing was readable, a missing README/license/tests folder is a real 0, not "unknown".
+  const docsScore = contentsResult.available || readme || license || tests ? ((readme ? 40 : 0) + (license ? 35 : 0) + (tests ? 25 : 0)) : null;
   const stalePulls = pullReviews.filter((pr) => (ageDays(pr.updatedAt) ?? 0) > 30).length;
   const prScore = pullsResult.available ? (pullReviews.length === 0 ? 100 : Math.max(25, 100 - stalePulls * 15)) : null;
   const components = [
@@ -219,7 +226,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         return { ok: false, input, error: { code: failure.status === 404 ? "NOT_FOUND" : failure.status === 429 ? "RATE_LIMITED" : "INSPECTION_FAILED", message: failure.message || "Could not inspect this repository." } };
       }
     }));
-    send(res, 200, { data: results, meta: { generatedAt: new Date().toISOString(), maxRepositories: 5, authenticated: Boolean(process.env.GITHUB_TOKEN) } });
+    const allRateLimited = results.every((item) => !item.ok && (item as { error?: { code?: string } }).error?.code === "RATE_LIMITED");
+    if (allRateLimited) res.setHeader("Retry-After", "60");
+    send(res, allRateLimited ? 429 : 200, { data: results, meta: { generatedAt: new Date().toISOString(), maxRepositories: 5, authenticated: Boolean(process.env.GITHUB_TOKEN) } });
   } catch {
     send(res, 500, { error: { code: "INSPECTION_FAILED", message: "Repository intelligence request failed." } });
   }

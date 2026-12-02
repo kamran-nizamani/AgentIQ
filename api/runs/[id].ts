@@ -14,12 +14,14 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   try {
     const url = new URL(req.url || "/", "https://agentiq.local");
     const segments = url.pathname.split("/").filter(Boolean);
-    const runId = decodeURIComponent(segments[segments.length - 1] || "");
+    let runId: string;
+    try { runId = decodeURIComponent(segments[segments.length - 1] || ""); }
+    catch { throw new GitHubLiveError("Run ID is not valid URL encoding.", 400); }
     const data = await getLiveRun(runId);
     res.statusCode = 200;
     res.end(JSON.stringify({ data }));
   } catch (error) {
     res.statusCode = error instanceof GitHubLiveError ? error.statusCode : 502;
-    res.end(JSON.stringify({ error: { code: error instanceof GitHubLiveError ? "GITHUB_LIVE_ERROR" : "INTERNAL_ERROR", message: error instanceof Error ? error.message : "Unable to load run details." } }));
+    res.end(JSON.stringify({ error: { code: error instanceof GitHubLiveError ? "GITHUB_LIVE_ERROR" : "INTERNAL_ERROR", message: error instanceof GitHubLiveError ? error.message : "Unable to load run details." } }));
   }
 }

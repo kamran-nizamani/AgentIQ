@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import handler from "../api/intelligence.js";
 
@@ -70,7 +70,12 @@ async function callHandler(url: string) {
   return { status: res.statusCode, headers: res.headers, body: JSON.parse(res.body) as any };
 }
 
-afterEach(() => vi.unstubAllGlobals());
+beforeEach(() => {
+  // Fixtures use fixed 2026-10 dates; pin the clock so maintenance/age scoring does not decay with wall-clock time.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-10-13T00:00:00Z"));
+});
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe("Engineering Intelligence API", () => {
   it("keeps inaccessible dependency alerts unknown and renormalizes health over available evidence", async () => {
