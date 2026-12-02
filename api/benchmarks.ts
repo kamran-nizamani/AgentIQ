@@ -72,7 +72,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       },
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Unable to compare benchmark runs.";
+    const message = error instanceof TypeError ? "Run records have missing or invalid fields." : error instanceof Error ? error.message : "Unable to compare benchmark runs.";
     const tooLarge = message.includes("1 MB limit");
     sendJson(res, tooLarge ? 413 : 400, {
       error: {
