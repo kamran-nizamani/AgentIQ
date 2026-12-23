@@ -3,7 +3,7 @@ import { validateEvidenceArtifact } from "../src/artifact-validation.js";
 
 const expected = { repository: "owner/repo", workflowRunId: 12345, commitSha: "abc123def456" };
 
-function artifact(overrides: { repository?: string; workflowRunId?: number; commitSha?: string; passed?: number; failed?: number } = {}) {
+function artifact(overrides: { repository?: string; workflowRunId?: number; commitSha?: string; runAttempt?: number; passed?: number; failed?: number } = {}) {
   const repository = overrides.repository ?? expected.repository;
   const workflowRunId = overrides.workflowRunId ?? expected.workflowRunId;
   const commitSha = overrides.commitSha ?? expected.commitSha;
@@ -21,7 +21,7 @@ function artifact(overrides: { repository?: string; workflowRunId?: number; comm
         kind: "workflow-run",
         timestamp: "2026-10-11T19:00:00.000Z",
         provenance: provenance(String(workflowRunId)),
-        data: { repository, workflowRunId, commitSha, workflowName: "CI" },
+        data: { repository, workflowRunId, runAttempt: overrides.runAttempt, commitSha, workflowName: "CI" },
       },
       {
         id: "test-suite:vitest:" + workflowRunId,
@@ -31,6 +31,7 @@ function artifact(overrides: { repository?: string; workflowRunId?: number; comm
         data: {
           repository,
           workflowRunId,
+          runAttempt: overrides.runAttempt,
           commitSha,
           framework: "vitest",
           total: 10,
@@ -49,6 +50,16 @@ describe("evidence artifact provenance validation", () => {
     expect(result.valid).toBe(true);
     expect(result.errors).toEqual([]);
     expect(result.testSummary).toEqual({ framework: "vitest", total: 10, passed: 10, failed: 0, skipped: 0 });
+  });
+
+  it("requires both evidence records to match the exact attempt when specified", () => {
+    const attempt = { ...expected, runAttempt: 2 };
+    expect(validateEvidenceArtifact(artifact({ runAttempt: 2 }), attempt).valid).toBe(true);
+    expect(validateEvidenceArtifact(artifact({ runAttempt: 1 }), attempt).valid).toBe(false);
+    expect(validateEvidenceArtifact(artifact(), attempt).valid).toBe(false);
+    const mixed = artifact({ runAttempt: 2 });
+    mixed.evidence[1].data.runAttempt = 1;
+    expect(validateEvidenceArtifact(mixed, attempt).errors).toContain("Test evidence run attempt does not match the requested CI attempt.");
   });
 
   it("rejects repository, run, and commit mismatches", () => {

@@ -5,6 +5,7 @@ export interface ExpectedArtifactProvenance {
   repository: string;
   workflowRunId: string | number;
   commitSha: string;
+  runAttempt?: number;
 }
 
 export interface ArtifactValidationResult {
@@ -40,12 +41,14 @@ export function validateEvidenceArtifact(value: unknown, expected: ExpectedArtif
   if (workflowData) {
     if (workflowData.repository !== expected.repository) errors.push("Workflow repository does not match the requested repository.");
     if (String(workflowData.workflowRunId ?? workflow?.provenance.sourceId) !== expectedRunId) errors.push("Workflow run ID does not match the requested CI run.");
+    if (expected.runAttempt !== undefined && workflowData.runAttempt !== expected.runAttempt) errors.push("Workflow run attempt does not match the requested CI attempt.");
     if (workflowData.commitSha !== expected.commitSha) errors.push("Workflow commit SHA does not match the requested commit.");
   }
 
   if (testData) {
     if (testData.repository !== expected.repository) errors.push("Test evidence repository does not match the requested repository.");
     if (String(testData.workflowRunId ?? "") !== expectedRunId) errors.push("Test evidence run ID does not match the requested CI run.");
+    if (expected.runAttempt !== undefined && testData.runAttempt !== expected.runAttempt) errors.push("Test evidence run attempt does not match the requested CI attempt.");
     if (testData.commitSha !== expected.commitSha) errors.push("Test evidence commit SHA does not match the requested commit.");
     const total = testData.total;
     const passed = testData.passed;
