@@ -390,6 +390,9 @@ async function collectArtifactTestEvidence(repository: string, raw: GitHubRunApi
     const bundle = parsed as EvidenceBundle;
     const tests = bundle.evidence.find((item) => item.kind === "test-suite");
     if (!tests || !validation.testSummary) return { status: "rejected", errors: ["Validated artifact did not contain a usable test-suite record."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
+    if (report.framework !== validation.testSummary.framework) {
+      return { status: "rejected", errors: ["Raw test report framework does not match the provenance-bound evidence summary."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
+    }
     if (report.total !== validation.testSummary.total || report.passed !== validation.testSummary.passed ||
         report.failed !== validation.testSummary.failed || report.skipped !== validation.testSummary.skipped) {
       return { status: "rejected", errors: ["Raw test report counts do not match the provenance-bound evidence summary."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha, testSummary: validation.testSummary };

@@ -140,6 +140,25 @@ describe("original CI artifact lookup", () => {
     expect(fetchMock.mock.calls.map(([url]) => url)).toContain("https://api.github.com/repos/owner/repo/actions/artifacts/2/zip");
   });
 
+  it("rejects a summary that labels the raw Vitest report as another framework", async () => {
+    const run = { ...fixture, event: "push", head_branch: "main", run_attempt: 2 };
+    const common = { repository: "owner/repo", workflowRunId: run.id, runAttempt: 2, commitSha: run.head_sha };
+    const provenance = { source: "github-actions", sourceId: "123456:2", collectedAt: run.updated_at, schemaVersion: "1.0" };
+    const bundle = { schemaVersion: "1.0", evidence: [
+      { id: "run", kind: "workflow-run", timestamp: run.updated_at, provenance, data: common },
+      { id: "tests", kind: "test-suite", timestamp: run.updated_at, provenance: { ...provenance, source: "test-report" },
+        data: { ...common, framework: "jest", total: 3, passed: 3, failed: 0, skipped: 0 } }
+    ] };
+    const archive = zipMembers({
+      "agentiq-evidence.json": JSON.stringify(bundle),
+      "test-results.json": JSON.stringify({ numTotalTests: 3, numPassedTests: 3, numFailedTests: 0, numPendingTests: 0 }),
+    });
+    mockRun(run, [{ id: 2, name: "agentiq-evidence-attempt-2", expired: false }], archive);
+    const result = await getLiveRun("123456");
+    expect(result.artifactEvidence?.status).toBe("rejected");
+    expect(result.testEvidenceAvailable).toBe(false);
+  });
+
   it("does not consult artifact downloads for a pull request", async () => {
     const fetchMock = mockRun(fixture, []);
     const result = await getLiveRun("123456");

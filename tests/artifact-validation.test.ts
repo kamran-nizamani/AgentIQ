@@ -84,6 +84,39 @@ describe("evidence artifact provenance validation", () => {
     expect(inconsistent.errors).toContain("Test counts are inconsistent: passed + failed + skipped must equal total.");
   });
 
+  it("rejects array payloads instead of skipping provenance validation", () => {
+    for (const index of [0, 1]) {
+      const bundle = artifact();
+      const input = {...bundle, evidence: bundle.evidence.map((item, i) => i === index ? {...item, data: []} : item)};
+      expect(validateEvidenceArtifact(input, expected).valid).toBe(false);
+    }
+  });
+
+  it("rejects ambiguous duplicate workflow and test-suite records", () => {
+    for (const index of [0, 1]) {
+      const bundle = artifact();
+      const conflict = {...bundle.evidence[index], id: "conflicting", data: {...bundle.evidence[index].data, repository: "other/repo"}};
+      const input = {...bundle, evidence: [...bundle.evidence, conflict]};
+      expect(validateEvidenceArtifact(input, expected).valid).toBe(false);
+    }
+  });
+
+  it("rejects non-scalar run IDs even if string coercion would match", () => {
+    const bundle = artifact();
+    for (const index of [0, 1]) {
+      const input = {...bundle, evidence: bundle.evidence.map((item, i) => i === index
+        ? {...item, data: {...item.data, workflowRunId: [expected.workflowRunId]}}
+        : item)};
+      expect(validateEvidenceArtifact(input, expected).valid).toBe(false);
+    }
+  });
+
+  it("rejects counts outside the safe integer range", () => {
+    const bundle = artifact({passed: Number.MAX_SAFE_INTEGER + 1});
+    bundle.evidence[1].data.total = Number.MAX_SAFE_INTEGER + 1;
+    expect(validateEvidenceArtifact(bundle, expected).valid).toBe(false);
+  });
+
   it("rejects unsupported or malformed bundle schemas", () => {
     expect(validateEvidenceArtifact({ schemaVersion: "2.0", evidence: [] }, expected)).toMatchObject({
       valid: false,
