@@ -17,4 +17,7 @@ An unknown attempt or unavailable endpoint does not fall back to the moving
 latest-attempt listing. Explicitly mismatched job identities are excluded.
 The returned test count and score both use the collected evidence from the
 same snapshot. Fallback log summaries are not equivalent to a verified artifact.
+Rejected artifacts expose validation errors, not accepted test counts; the run
+view also hides rejected or unavailable artifact counts from historical records.
+Any accepted fallback test evidence remains separate.
 An artifact is evidence of a particular CI attempt, not proof of agent identity.

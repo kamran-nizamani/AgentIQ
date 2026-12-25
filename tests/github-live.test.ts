@@ -57,12 +57,13 @@ describe("live GitHub Actions normalization", () => {
 describe("original CI artifact lookup", () => {
   afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
-  function mockRun(run: GitHubRunApi, artifacts: object[], archive?: Uint8Array) {
+  function mockRun(run: GitHubRunApi, artifacts: object[], archive?: Uint8Array, jobs: object[] = []) {
     vi.stubEnv("AGENTIQ_GITHUB_REPOSITORY", "owner/repo");
     vi.stubEnv("SUPABASE_URL", "");
     const fetchMock = vi.fn(async (input: string) => {
       if (input.endsWith("/actions/runs/123456")) return Response.json(run);
-      if (input.endsWith("/actions/runs/123456/attempts/" + run.run_attempt + "/jobs?per_page=100")) return Response.json({ jobs: [] });
+      if (input.endsWith("/actions/runs/123456/attempts/" + run.run_attempt + "/jobs?per_page=100")) return Response.json({ jobs });
+      if (input.endsWith("/actions/jobs/99/logs")) return new Response("Tests: 1 failed, 2 passed, 3 total");
       if (input.endsWith("/actions/runs/123456/artifacts?per_page=100")) return Response.json({ artifacts });
       if (input.endsWith("/actions/artifacts/2/zip") && archive) return new Response(Buffer.from(archive));
       if (input.includes("/commits/")) return new Response(null, { status: 404 });
@@ -158,6 +159,31 @@ describe("original CI artifact lookup", () => {
     const result = await getLiveRun("123456");
     expect(result.artifactEvidence?.status).toBe("rejected");
     expect(result.testEvidenceAvailable).toBe(false);
+  });
+
+  it.each(["provenance", "raw-counts"])("does not expose rejected %s claims as an accepted test summary", async (kind) => {
+    const run = { ...fixture, event: "push", head_branch: "main", run_attempt: 2 };
+    const common = { repository: "owner/repo", workflowRunId: run.id, runAttempt: 2, commitSha: run.head_sha };
+    const provenance = { source: "github-actions", sourceId: "123456:2", collectedAt: run.updated_at, schemaVersion: "1.0" };
+    const bundle = { schemaVersion: "1.0", evidence: [
+      { id: "run", kind: "workflow-run", timestamp: run.updated_at, provenance, data: common },
+      { id: "tests", kind: "test-suite", timestamp: run.updated_at, provenance: { ...provenance, source: "test-report" },
+        data: { ...common, runAttempt: kind === "provenance" ? 1 : 2, framework: "vitest", total: 999, passed: 999, failed: 0, skipped: 0 } }
+    ] };
+    const archive = zipMembers({
+      "agentiq-evidence.json": JSON.stringify(bundle),
+      "test-results.json": JSON.stringify({ numTotalTests: 3, numPassedTests: 2, numFailedTests: 1, numPendingTests: 0 }),
+    });
+    const jobs = kind === "raw-counts" ? [{ id: 99, name: "test", status: "completed", conclusion: "failure", run_id: run.id, run_attempt: run.run_attempt, head_sha: run.head_sha }] : [];
+    mockRun(run, [{ id: 2, name: "agentiq-evidence-attempt-2", expired: false }], archive, jobs);
+    const result = await getLiveRun("123456");
+    expect(result.artifactEvidence?.status).toBe("rejected");
+    expect(result.artifactEvidence?.errors.length).toBeGreaterThan(0);
+    expect(result.artifactEvidence?.testSummary).toBeUndefined();
+    expect(result.testEvidenceAvailable).toBe(kind === "raw-counts");
+    expect(result.tests).toEqual(kind === "raw-counts"
+      ? { total: 3, passed: 2, failed: 1 }
+      : { total: 0, passed: 0, failed: 0 });
   });
 
   it("does not consult artifact downloads for a pull request", async () => {

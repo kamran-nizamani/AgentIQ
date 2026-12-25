@@ -383,7 +383,7 @@ async function collectArtifactTestEvidence(repository: string, raw: GitHubRunApi
     let parsed: unknown;
     try { parsed = JSON.parse(json); } catch { return { status: "rejected", errors: ["Evidence artifact JSON is malformed."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha }; }
     const validation = validateEvidenceArtifact(parsed, expected);
-    if (!validation.valid) return { status: "rejected", errors: validation.errors, collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha, ...(validation.testSummary ? { testSummary: validation.testSummary } : {}) };
+    if (!validation.valid) return { status: "rejected", errors: validation.errors, collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
     const rawReport = readZipTextMember(archive, "test-results.json");
     if (!rawReport) return { status: "rejected", errors: ["Evidence artifact is missing raw test-results.json."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
     let report;
@@ -400,7 +400,7 @@ async function collectArtifactTestEvidence(repository: string, raw: GitHubRunApi
     }
     if (report.total !== validation.testSummary.total || report.passed !== validation.testSummary.passed ||
         report.failed !== validation.testSummary.failed || report.skipped !== validation.testSummary.skipped) {
-      return { status: "rejected", errors: ["Raw test report counts do not match the provenance-bound evidence summary."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha, testSummary: validation.testSummary };
+      return { status: "rejected", errors: ["Raw test report counts do not match the provenance-bound evidence summary."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
     }
     evidence.evidence.push(tests);
     return { status: "verified", errors: [], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha, testSummary: { framework: report.framework, total: report.total, passed: report.passed, failed: report.failed, skipped: report.skipped } };
