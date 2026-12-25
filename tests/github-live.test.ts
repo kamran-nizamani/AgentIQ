@@ -62,7 +62,7 @@ describe("original CI artifact lookup", () => {
     vi.stubEnv("SUPABASE_URL", "");
     const fetchMock = vi.fn(async (input: string) => {
       if (input.endsWith("/actions/runs/123456")) return Response.json(run);
-      if (input.endsWith("/actions/runs/123456/jobs?per_page=100")) return Response.json({ jobs: [] });
+      if (input.endsWith("/actions/runs/123456/attempts/" + run.run_attempt + "/jobs?per_page=100")) return Response.json({ jobs: [] });
       if (input.endsWith("/actions/runs/123456/artifacts?per_page=100")) return Response.json({ artifacts });
       if (input.endsWith("/actions/artifacts/2/zip") && archive) return new Response(Buffer.from(archive));
       if (input.includes("/commits/")) return new Response(null, { status: 404 });
@@ -137,6 +137,7 @@ describe("original CI artifact lookup", () => {
     const result = await getLiveRun("123456");
     expect(result.artifactEvidence).toMatchObject({ status: "verified", testSummary: { total: 3, passed: 2, failed: 1 } });
     expect(result.outcome).toBe("failure");
+    expect(result.tests).toEqual({ total: 3, passed: 2, failed: 1 });
     expect(fetchMock.mock.calls.map(([url]) => url)).toContain("https://api.github.com/repos/owner/repo/actions/artifacts/2/zip");
   });
 
@@ -164,5 +165,76 @@ describe("original CI artifact lookup", () => {
     const result = await getLiveRun("123456");
     expect(result.artifactEvidence?.status).toBe("unavailable");
     expect(fetchMock.mock.calls.some(([url]) => url.includes("/artifacts"))).toBe(false);
+  });
+});
+
+describe("attempt-pinned job and fallback log evidence", () => {
+  afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
+  const originalJob = {
+    id: 10, run_id: 123456, run_attempt: 1, head_sha: fixture.head_sha,
+    name: "test", status: "completed", conclusion: "failure",
+  };
+  const rerunJob = { ...originalJob, id: 20, run_attempt: 2, conclusion: "success" };
+
+  function mockAttempt(run: GitHubRunApi, pinnedJobs: object[] | null) {
+    vi.stubEnv("AGENTIQ_GITHUB_REPOSITORY", "owner/repo");
+    vi.stubEnv("SUPABASE_URL", "");
+    const fetchMock = vi.fn(async (input: string) => {
+      if (input.endsWith("/actions/runs/123456")) return Response.json(run);
+      // Models a rerun starting after the initial workflow metadata read.
+      if (input.endsWith("/actions/runs/123456/jobs?per_page=100")) {
+        return Response.json({ jobs: [rerunJob] });
+      }
+      if (input.endsWith("/actions/runs/123456/attempts/1/jobs?per_page=100")) {
+        return pinnedJobs === null ? new Response(null, { status: 404 }) : Response.json({ jobs: pinnedJobs });
+      }
+      if (input.endsWith("/actions/jobs/10/logs")) return new Response("Tests: 1 failed, 2 passed, 3 total");
+      if (input.endsWith("/actions/jobs/20/logs")) return new Response("Tests: 99 passed, 99 total");
+      if (input.includes("/commits/")) return new Response(null, { status: 404 });
+      throw new Error("Unexpected request: " + input);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  it("uses only the observed attempt's jobs and logs despite a later rerun", async () => {
+    const fetchMock = mockAttempt({ ...fixture, conclusion: "failure" }, [originalJob]);
+    const result = await getLiveRun("123456");
+    expect(result.outcome).toBe("failure");
+    expect(result.jobs.map(job => job.id)).toEqual([10]);
+    expect(result.tests).toEqual({ total: 3, passed: 2, failed: 1 });
+    expect(result.evidence.evidence.find(item => item.kind === "test-suite")?.data).toMatchObject({
+      repository: "owner/repo", workflowRunId: 123456, runAttempt: 1, commitSha: fixture.head_sha,
+    });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toContain("https://api.github.com/repos/owner/repo/actions/runs/123456/attempts/1/jobs?per_page=100");
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith("/actions/jobs/20/logs"))).toBe(false);
+  });
+
+  it("does not substitute jobs from a different attempt even if returned by the pinned endpoint", async () => {
+    const fetchMock = mockAttempt({ ...fixture, conclusion: "failure" }, [originalJob, rerunJob]);
+    const result = await getLiveRun("123456");
+    expect(result.jobs.map(job => job.id)).toEqual([10]);
+    expect(result.tests.total).toBe(3);
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith("/actions/jobs/20/logs"))).toBe(false);
+    expect(result.recommendations.some(text => /excluded.*job/i.test(text))).toBe(true);
+  });
+
+  it.each([undefined, 0, 1.5])("does not use unbound job logs when the run attempt is %s", async (run_attempt) => {
+    const fetchMock = mockAttempt({ ...fixture, run_attempt }, []);
+    const result = await getLiveRun("123456");
+    expect(result.jobs).toEqual([]);
+    expect(result.testEvidenceAvailable).toBe(false);
+    expect(result.recommendations.some(text => /job.*attempt/i.test(text))).toBe(true);
+    expect(fetchMock.mock.calls.some(([url]) => /\/jobs(?:\?|\/)/.test(url))).toBe(false);
+  });
+
+  it("keeps workflow metadata but no unpinned fallback if the attempt job lookup fails", async () => {
+    const fetchMock = mockAttempt(fixture, null);
+    const result = await getLiveRun("123456");
+    expect(result.outcome).toBe("success");
+    expect(result.jobs).toEqual([]);
+    expect(result.testEvidenceAvailable).toBe(false);
+    expect(result.recommendations.some(text => /job.*unavailable/i.test(text))).toBe(true);
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith("/actions/runs/123456/jobs?per_page=100"))).toBe(false);
   });
 });

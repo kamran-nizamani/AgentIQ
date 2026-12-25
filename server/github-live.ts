@@ -29,6 +29,9 @@ export type GitHubRunApi = {
 
 type GitHubJobApi = {
   id: number;
+  run_id?: number;
+  run_attempt?: number;
+  head_sha?: string;
   name: string;
   status: string;
   conclusion: string | null;
@@ -139,14 +142,14 @@ async function githubGetText(path: string): Promise<string> {
   return new TextDecoder().decode(bytes).slice(-2_000_000);
 }
 
-async function collectTestEvidence(repository: string, jobs: GitHubJobApi[], evidence: EvidenceBundle): Promise<void> {
+async function collectTestEvidence(repository: string, raw: GitHubRunApi, jobs: GitHubJobApi[], evidence: EvidenceBundle): Promise<void> {
   const candidates = jobs.filter((job) => job.status === "completed" && /test|ci/i.test(job.name)).slice(0, 8);
   const summaries = await Promise.all(candidates.map(async (job) => {
     try {
       const log = await githubGetText("/repos/" + repository + "/actions/jobs/" + job.id + "/logs");
       const summary = parseTestLogSummary(log);
       if (!summary || summary.total <= 0) return null;
-      return ingestTestEvidence({
+      const testEvidence = ingestTestEvidence({
         framework: summary.framework,
         total: summary.total,
         passed: summary.passed,
@@ -155,6 +158,8 @@ async function collectTestEvidence(repository: string, jobs: GitHubJobApi[], evi
         durationMs: summary.durationMs,
         sourceId: "github-job-log:" + job.id,
       });
+      Object.assign(testEvidence.data, { repository, workflowRunId: raw.id, runAttempt: raw.run_attempt, commitSha: raw.head_sha });
+      return testEvidence;
     } catch {
       // A missing or inaccessible log is not test evidence.
       return null;
@@ -405,6 +410,32 @@ async function collectArtifactTestEvidence(repository: string, raw: GitHubRunApi
   }
 }
 
+/** Bind jobs to the attempt observed in the run metadata, not GitHub's moving
+ * latest-attempt listing. Do not fall back to unbound logs after an error. */
+async function collectAttemptJobs(repository: string, raw: GitHubRunApi): Promise<{ jobs: GitHubJobApi[]; notes: string[] }> {
+  const attempt = raw.run_attempt;
+  if (typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1) {
+    return { jobs: [], notes: ["Job evidence unavailable because the workflow run attempt is unknown."] };
+  }
+  try {
+    const path = "/repos/" + repository + "/actions/runs/" + raw.id + "/attempts/" + attempt + "/jobs?per_page=100";
+    const payload = await githubGet<GitHubJobsResponse>(path);
+    if (!Array.isArray(payload.jobs)) return { jobs: [], notes: ["Job evidence unavailable: invalid attempt job response."] };
+    // The attempt-scoped API establishes the association. When GitHub also
+    // supplies identity fields, discard any explicitly mismatched job.
+    const jobs = payload.jobs.filter(job => job && Number.isSafeInteger(job.id) && job.id > 0 &&
+      (job.run_id === undefined || job.run_id === raw.id) &&
+      (job.run_attempt === undefined || job.run_attempt === attempt) &&
+      (job.head_sha === undefined || job.head_sha === raw.head_sha));
+    const notes: string[] = [];
+    if (jobs.length !== payload.jobs.length) notes.push("Excluded jobs with mismatched run, attempt, commit or invalid identity.");
+    if (payload.total_count > payload.jobs.length) notes.push("Job evidence is limited to the first 100 jobs of the observed attempt.");
+    return { jobs, notes };
+  } catch {
+    return { jobs: [], notes: ["Job evidence unavailable for observed workflow attempt " + attempt + "."] };
+  }
+}
+
 export async function getLiveRun(runId: string): Promise<LiveRunRecord & { evidence: EvidenceBundle; evaluation: ReturnType<typeof evaluateEvidence>; jobs: GitHubJobApi[] }> {
   if (!/^\d+$/.test(runId)) throw new GitHubLiveError("Run ID must be a numeric GitHub Actions run ID.", 400);
   const repository = configuredRepository();
@@ -419,11 +450,14 @@ export async function getLiveRun(runId: string): Promise<LiveRunRecord & { evide
     }
     throw error;
   }
-  const jobsPayload = await githubGet<GitHubJobsResponse>("/repos/" + repository + "/actions/runs/" + runId + "/jobs?per_page=100");
-  const normalized = normalizeWorkflowRun(repository, raw, jobsPayload.jobs);
+  const { jobs, notes: jobNotes } = await collectAttemptJobs(repository, raw);
+  const normalized = normalizeWorkflowRun(repository, raw, jobs);
+  for (const item of normalized.evidence.evidence) {
+    if (item.kind === "workflow-job") item.data.runAttempt = raw.run_attempt;
+  }
   const artifactEvidence = await collectArtifactTestEvidence(repository, raw, normalized.evidence);
   normalized.artifactEvidence = artifactEvidence;
-  if (artifactEvidence.status !== "verified") await collectTestEvidence(repository, jobsPayload.jobs, normalized.evidence);
+  if (artifactEvidence.status !== "verified") await collectTestEvidence(repository, raw, jobs, normalized.evidence);
   await collectCommitEvidence(repository, raw, normalized.evidence);
   const refreshedRun = evidenceBundleToAgentRun(normalized.evidence);
   refreshedRun.id = String(raw.id);
@@ -438,8 +472,9 @@ export async function getLiveRun(runId: string): Promise<LiveRunRecord & { evide
   normalized.riskCount = refreshedEvaluation.riskSignals.length;
   normalized.durationMs = refreshedRun.execution.durationMs;
   normalized.changes = refreshedRun.changes;
+  normalized.tests = refreshedRun.tests;
   normalized.breakdown = refreshedEvaluation.evaluation.breakdown;
-  normalized.recommendations = refreshedEvaluation.evaluation.recommendations;
+  normalized.recommendations = [...refreshedEvaluation.evaluation.recommendations, ...jobNotes];
   normalized.evidenceKinds = normalized.evidence.evidence.map((item) => item.kind);
   normalized.testEvidenceAvailable = normalized.evidence.evidence.some((item) => item.kind === "test-suite");
   normalized.diffEvidenceAvailable = normalized.evidence.evidence.some((item) => item.kind === "diff");
@@ -450,7 +485,7 @@ export async function getLiveRun(runId: string): Promise<LiveRunRecord & { evide
   if (artifactEvidence.status !== "verified" && artifactEvidence.errors.length) {
     normalized.recommendations = [...normalized.recommendations, "Evidence artifact " + artifactEvidence.status + ": " + artifactEvidence.errors.join(" ")];
   }
-  const detail = { ...normalized, jobs: jobsPayload.jobs };
+  const detail = { ...normalized, jobs };
   if (durableStorageConfigured()) {
     try { await saveRunDetail(repository, runId, detail, normalized.storedAt); }
     catch { /* transient archive failures must not break live details */ }
