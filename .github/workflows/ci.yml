@@ -19,4 +19,17 @@ jobs:
       - run: npm run api:typecheck
       - run: npm run web:typecheck
       - run: npm run web:build
-      - run: npm test
+      - name: Run tests and write original report
+        run: npm test -- --reporter=default --reporter=json --outputFile=test-results.json
+      - name: Bind test report to this CI attempt
+        if: ${{ !cancelled() && github.event_name == 'push' && hashFiles('test-results.json') != '' }}
+        run: node --import tsx scripts/write-ci-evidence.ts
+      - name: Upload original CI evidence
+        if: ${{ !cancelled() && github.event_name == 'push' && hashFiles('agentiq-evidence.json') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentiq-evidence-attempt-${{ github.run_attempt }}
+          path: |
+            agentiq-evidence.json
+            test-results.json
+          if-no-files-found: error

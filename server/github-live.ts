@@ -29,6 +29,9 @@ export type GitHubRunApi = {
 
 type GitHubJobApi = {
   id: number;
+  run_id?: number;
+  run_attempt?: number;
+  head_sha?: string;
   name: string;
   status: string;
   conclusion: string | null;
@@ -139,14 +142,14 @@ async function githubGetText(path: string): Promise<string> {
   return new TextDecoder().decode(bytes).slice(-2_000_000);
 }
 
-async function collectTestEvidence(repository: string, jobs: GitHubJobApi[], evidence: EvidenceBundle): Promise<void> {
+async function collectTestEvidence(repository: string, raw: GitHubRunApi, jobs: GitHubJobApi[], evidence: EvidenceBundle): Promise<void> {
   const candidates = jobs.filter((job) => job.status === "completed" && /test|ci/i.test(job.name)).slice(0, 8);
   const summaries = await Promise.all(candidates.map(async (job) => {
     try {
       const log = await githubGetText("/repos/" + repository + "/actions/jobs/" + job.id + "/logs");
       const summary = parseTestLogSummary(log);
       if (!summary || summary.total <= 0) return null;
-      return ingestTestEvidence({
+      const testEvidence = ingestTestEvidence({
         framework: summary.framework,
         total: summary.total,
         passed: summary.passed,
@@ -155,6 +158,8 @@ async function collectTestEvidence(repository: string, jobs: GitHubJobApi[], evi
         durationMs: summary.durationMs,
         sourceId: "github-job-log:" + job.id,
       });
+      Object.assign(testEvidence.data, { repository, workflowRunId: raw.id, runAttempt: raw.run_attempt, commitSha: raw.head_sha });
+      return testEvidence;
     } catch {
       // A missing or inaccessible log is not test evidence.
       return null;
@@ -345,26 +350,22 @@ async function collectCommitEvidence(repository: string, raw: GitHubRunApi, evid
   }
 }
 
-type EvidenceCollectorRun = { id: number; head_sha: string; status: string; conclusion: string | null; path?: string; name?: string; created_at?: string };
-type EvidenceCollectorRunsResponse = { workflow_runs: EvidenceCollectorRun[] };
 type EvidenceArtifact = { id: number; name: string; expired: boolean; digest?: string | null; size_in_bytes?: number };
 
 async function collectArtifactTestEvidence(repository: string, raw: GitHubRunApi, evidence: EvidenceBundle): Promise<NonNullable<LiveRunRecord["artifactEvidence"]>> {
   const base = "/repos/" + repository;
-  const expected = { repository, workflowRunId: raw.id, commitSha: raw.head_sha };
+  const unavailable = { collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
+  const attempt = raw.run_attempt;
+  if (raw.event !== "push" || raw.head_branch !== "main" || raw.path !== ".github/workflows/ci.yml" || raw.status !== "completed" || typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1) {
+    return { ...unavailable, status: "unavailable", errors: ["Original CI evidence requires a completed main-branch CI push with a known attempt."] };
+  }
+  const expected = { repository, workflowRunId: raw.id, commitSha: raw.head_sha, runAttempt: attempt };
   try {
-    const collectors = await githubGet<EvidenceCollectorRunsResponse>(
-      base + "/actions/workflows/agentiq-evidence.yml/runs?head_sha=" + encodeURIComponent(raw.head_sha) + "&per_page=20"
-    );
-    const collector = (collectors.workflow_runs || [])
-      .filter((run) => run.head_sha === raw.head_sha && run.status === "completed" && run.conclusion === "success")
-      .sort((a, b) => Date.parse(b.created_at || "") - Date.parse(a.created_at || ""))[0];
-    if (!collector) return { status: "unavailable", errors: ["No successful AgentIQ Evidence collector run was found for this exact commit."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
-    const artifactResponse = await githubGet<{ artifacts: EvidenceArtifact[] }>(base + "/actions/runs/" + collector.id + "/artifacts?per_page=100");
-    const artifact = (artifactResponse.artifacts || []).find((item) => item.name === "agentiq-evidence" && !item.expired);
-    if (!artifact) return { status: "unavailable", errors: ["The evidence collector completed, but its agentiq-evidence artifact is missing or expired."], collectorRunId: String(collector.id), repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
+    const artifactResponse = await githubGet<{ artifacts: EvidenceArtifact[] }>(base + "/actions/runs/" + raw.id + "/artifacts?per_page=100");
+    const artifact = (artifactResponse.artifacts || []).find((item) => item.name === "agentiq-evidence-attempt-" + attempt && !item.expired);
+    if (!artifact) return { ...unavailable, status: "unavailable", errors: ["Original CI evidence for this exact run attempt is missing or expired."] };
     if (typeof artifact.size_in_bytes === "number" && artifact.size_in_bytes > 10_000_000) {
-      return { status: "rejected", errors: ["Evidence artifact exceeds the 10 MB download limit."], collectorRunId: String(collector.id), repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
+      return { status: "rejected", errors: ["Evidence artifact exceeds the 10 MB download limit."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
     }
     const token = process.env.GITHUB_TOKEN;
     const headers: Record<string, string> = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "AgentIQ" };
@@ -372,37 +373,66 @@ async function collectArtifactTestEvidence(repository: string, raw: GitHubRunApi
     const response = await fetch("https://api.github.com" + base + "/actions/artifacts/" + artifact.id + "/zip", { headers, cache: "no-store", redirect: "follow", signal: AbortSignal.timeout(20_000) });
     if (!response.ok) throw new GitHubLiveError("GitHub could not download the evidence artifact (HTTP " + response.status + ").", response.status === 403 ? 502 : 502);
     const archive = new Uint8Array(await response.arrayBuffer());
-    if (archive.byteLength > 10_000_000) return { status: "rejected", errors: ["Downloaded evidence artifact exceeds the 10 MB limit."], collectorRunId: String(collector.id), repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
+    if (archive.byteLength > 10_000_000) return { status: "rejected", errors: ["Downloaded evidence artifact exceeds the 10 MB limit."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
     if (artifact.digest) {
       const actual = "sha256:" + createHash("sha256").update(archive).digest("hex");
-      if (actual !== artifact.digest) return { status: "rejected", errors: ["Artifact SHA-256 digest does not match GitHub's artifact metadata."], collectorRunId: String(collector.id), repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
+      if (actual !== artifact.digest) return { status: "rejected", errors: ["Artifact SHA-256 digest does not match GitHub's artifact metadata."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
     }
     const json = readZipTextMember(archive, "agentiq-evidence.json");
-    if (!json) return { status: "rejected", errors: ["The artifact ZIP does not contain agentiq-evidence.json at its root."], collectorRunId: String(collector.id), repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
+    if (!json) return { status: "rejected", errors: ["The artifact ZIP does not contain agentiq-evidence.json at its root."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
     let parsed: unknown;
-    try { parsed = JSON.parse(json); } catch { return { status: "rejected", errors: ["Evidence artifact JSON is malformed."], collectorRunId: String(collector.id), repository, workflowRunId: String(raw.id), commitSha: raw.head_sha }; }
+    try { parsed = JSON.parse(json); } catch { return { status: "rejected", errors: ["Evidence artifact JSON is malformed."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha }; }
     const validation = validateEvidenceArtifact(parsed, expected);
-    if (!validation.valid) return { status: "rejected", errors: validation.errors, collectorRunId: String(collector.id), repository, workflowRunId: String(raw.id), commitSha: raw.head_sha, ...(validation.testSummary ? { testSummary: validation.testSummary } : {}) };
+    if (!validation.valid) return { status: "rejected", errors: validation.errors, collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
     const rawReport = readZipTextMember(archive, "test-results.json");
-    if (!rawReport) return { status: "rejected", errors: ["Evidence artifact is missing raw test-results.json."], collectorRunId: String(collector.id), repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
+    if (!rawReport) return { status: "rejected", errors: ["Evidence artifact is missing raw test-results.json."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
     let report;
     try { report = parseTestReport(rawReport, "vitest-json"); }
     catch (error) {
       const message = error instanceof Error ? error.message : "Raw test report is invalid.";
-      return { status: "rejected", errors: ["Raw test report rejected: " + message.slice(0, 200)], collectorRunId: String(collector.id), repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
+      return { status: "rejected", errors: ["Raw test report rejected: " + message.slice(0, 200)], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
     }
     const bundle = parsed as EvidenceBundle;
     const tests = bundle.evidence.find((item) => item.kind === "test-suite");
-    if (!tests || !validation.testSummary) return { status: "rejected", errors: ["Validated artifact did not contain a usable test-suite record."], collectorRunId: String(collector.id), repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
+    if (!tests || !validation.testSummary) return { status: "rejected", errors: ["Validated artifact did not contain a usable test-suite record."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
+    if (report.framework !== validation.testSummary.framework) {
+      return { status: "rejected", errors: ["Raw test report framework does not match the provenance-bound evidence summary."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
+    }
     if (report.total !== validation.testSummary.total || report.passed !== validation.testSummary.passed ||
         report.failed !== validation.testSummary.failed || report.skipped !== validation.testSummary.skipped) {
-      return { status: "rejected", errors: ["Raw test report counts do not match the provenance-bound evidence summary."], collectorRunId: String(collector.id), repository, workflowRunId: String(raw.id), commitSha: raw.head_sha, testSummary: validation.testSummary };
+      return { status: "rejected", errors: ["Raw test report counts do not match the provenance-bound evidence summary."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
     }
     evidence.evidence.push(tests);
-    return { status: "verified", errors: [], collectorRunId: String(collector.id), repository, workflowRunId: String(raw.id), commitSha: raw.head_sha, testSummary: { framework: report.framework, total: report.total, passed: report.passed, failed: report.failed, skipped: report.skipped } };
+    return { status: "verified", errors: [], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha, testSummary: { framework: report.framework, total: report.total, passed: report.passed, failed: report.failed, skipped: report.skipped } };
   } catch (error) {
     const message = error instanceof Error ? error.message : "Evidence artifact ingestion failed.";
     return { status: "unavailable", errors: [message.slice(0, 300)], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
+  }
+}
+
+/** Bind jobs to the attempt observed in the run metadata, not GitHub's moving
+ * latest-attempt listing. Do not fall back to unbound logs after an error. */
+async function collectAttemptJobs(repository: string, raw: GitHubRunApi): Promise<{ jobs: GitHubJobApi[]; notes: string[] }> {
+  const attempt = raw.run_attempt;
+  if (typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1) {
+    return { jobs: [], notes: ["Job evidence unavailable because the workflow run attempt is unknown."] };
+  }
+  try {
+    const path = "/repos/" + repository + "/actions/runs/" + raw.id + "/attempts/" + attempt + "/jobs?per_page=100";
+    const payload = await githubGet<GitHubJobsResponse>(path);
+    if (!Array.isArray(payload.jobs)) return { jobs: [], notes: ["Job evidence unavailable: invalid attempt job response."] };
+    // The attempt-scoped API establishes the association. When GitHub also
+    // supplies identity fields, discard any explicitly mismatched job.
+    const jobs = payload.jobs.filter(job => job && Number.isSafeInteger(job.id) && job.id > 0 &&
+      (job.run_id === undefined || job.run_id === raw.id) &&
+      (job.run_attempt === undefined || job.run_attempt === attempt) &&
+      (job.head_sha === undefined || job.head_sha === raw.head_sha));
+    const notes: string[] = [];
+    if (jobs.length !== payload.jobs.length) notes.push("Excluded jobs with mismatched run, attempt, commit or invalid identity.");
+    if (payload.total_count > payload.jobs.length) notes.push("Job evidence is limited to the first 100 jobs of the observed attempt.");
+    return { jobs, notes };
+  } catch {
+    return { jobs: [], notes: ["Job evidence unavailable for observed workflow attempt " + attempt + "."] };
   }
 }
 
@@ -420,11 +450,14 @@ export async function getLiveRun(runId: string): Promise<LiveRunRecord & { evide
     }
     throw error;
   }
-  const jobsPayload = await githubGet<GitHubJobsResponse>("/repos/" + repository + "/actions/runs/" + runId + "/jobs?per_page=100");
-  const normalized = normalizeWorkflowRun(repository, raw, jobsPayload.jobs);
+  const { jobs, notes: jobNotes } = await collectAttemptJobs(repository, raw);
+  const normalized = normalizeWorkflowRun(repository, raw, jobs);
+  for (const item of normalized.evidence.evidence) {
+    if (item.kind === "workflow-job") item.data.runAttempt = raw.run_attempt;
+  }
   const artifactEvidence = await collectArtifactTestEvidence(repository, raw, normalized.evidence);
   normalized.artifactEvidence = artifactEvidence;
-  if (artifactEvidence.status !== "verified") await collectTestEvidence(repository, jobsPayload.jobs, normalized.evidence);
+  if (artifactEvidence.status !== "verified") await collectTestEvidence(repository, raw, jobs, normalized.evidence);
   await collectCommitEvidence(repository, raw, normalized.evidence);
   const refreshedRun = evidenceBundleToAgentRun(normalized.evidence);
   refreshedRun.id = String(raw.id);
@@ -439,8 +472,9 @@ export async function getLiveRun(runId: string): Promise<LiveRunRecord & { evide
   normalized.riskCount = refreshedEvaluation.riskSignals.length;
   normalized.durationMs = refreshedRun.execution.durationMs;
   normalized.changes = refreshedRun.changes;
+  normalized.tests = refreshedRun.tests;
   normalized.breakdown = refreshedEvaluation.evaluation.breakdown;
-  normalized.recommendations = refreshedEvaluation.evaluation.recommendations;
+  normalized.recommendations = [...refreshedEvaluation.evaluation.recommendations, ...jobNotes];
   normalized.evidenceKinds = normalized.evidence.evidence.map((item) => item.kind);
   normalized.testEvidenceAvailable = normalized.evidence.evidence.some((item) => item.kind === "test-suite");
   normalized.diffEvidenceAvailable = normalized.evidence.evidence.some((item) => item.kind === "diff");
@@ -451,7 +485,7 @@ export async function getLiveRun(runId: string): Promise<LiveRunRecord & { evide
   if (artifactEvidence.status !== "verified" && artifactEvidence.errors.length) {
     normalized.recommendations = [...normalized.recommendations, "Evidence artifact " + artifactEvidence.status + ": " + artifactEvidence.errors.join(" ")];
   }
-  const detail = { ...normalized, jobs: jobsPayload.jobs };
+  const detail = { ...normalized, jobs };
   if (durableStorageConfigured()) {
     try { await saveRunDetail(repository, runId, detail, normalized.storedAt); }
     catch { /* transient archive failures must not break live details */ }

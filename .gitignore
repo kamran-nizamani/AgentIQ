@@ -10,3 +10,7 @@ data/*.sqlite
 data/*.sqlite-shm
 data/*.sqlite-wal
 *.tsbuildinfo
+
+# Generated CI test evidence
+/test-results.json
+/agentiq-evidence.json

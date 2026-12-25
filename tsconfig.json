@@ -11,6 +11,7 @@
     "src",
     "tests",
     "server",
-    "api"
+    "api",
+    "scripts"
   ]
 }
