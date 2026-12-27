@@ -64,7 +64,7 @@ describe("original CI artifact lookup", () => {
     vi.stubEnv("SUPABASE_URL", "");
     const fetchMock = vi.fn(async (input: string) => {
       if (input.endsWith("/actions/runs/123456")) return Response.json(run);
-      if (input.endsWith("/actions/runs/123456/attempts/" + run.run_attempt + "/jobs?per_page=100")) return Response.json({ jobs });
+      if (input.endsWith("/actions/runs/123456/attempts/" + run.run_attempt + "/jobs?per_page=100")) return Response.json({ total_count: jobs.length, jobs });
       if (input.endsWith("/actions/jobs/99/logs")) return new Response("Tests: 1 failed, 2 passed, 3 total");
       if (input.endsWith("/actions/runs/123456/artifacts?per_page=100")) return Response.json({ artifacts });
       if (input.endsWith("/actions/artifacts/2/zip") && archive) return new Response(Buffer.from(archive));
@@ -136,10 +136,12 @@ describe("original CI artifact lookup", () => {
     const fetchMock = mockRun(run, [
       { id: 1, name: "agentiq-evidence-attempt-1", expired: false },
       { id: 2, name: "agentiq-evidence-attempt-2", expired: false },
-    ], archive);
+    ], archive, [{ id: 99, name: "test", status: "completed", conclusion: "failure", run_attempt: 1 }]);
     const result = await getLiveRun("123456");
     expect(result.artifactEvidence).toMatchObject({ status: "verified", testSummary: { total: 3, passed: 2, failed: 1 } });
     expect(result.outcome).toBe("failure");
+    expect(result.testAssessment).toBe("assessed");
+    expect(result.testEvidenceAvailable).toBe(true);
     expect(result.tests).toEqual({ total: 3, passed: 2, failed: 1 });
     expect(fetchMock.mock.calls.map(([url]) => url)).toContain("https://api.github.com/repos/owner/repo/actions/artifacts/2/zip");
   });
@@ -214,7 +216,7 @@ describe("attempt-pinned job and fallback log evidence", () => {
         return Response.json({ jobs: [rerunJob] });
       }
       if (input.endsWith("/actions/runs/123456/attempts/1/jobs?per_page=100")) {
-        return pinnedJobs === null ? new Response(null, { status: 404 }) : Response.json({ jobs: pinnedJobs });
+        return pinnedJobs === null ? new Response(null, { status: 404 }) : Response.json({ total_count: pinnedJobs.length, jobs: pinnedJobs });
       }
       if (input.endsWith("/actions/jobs/10/logs")) return new Response("Tests: 1 failed, 2 passed, 3 total");
       if (input.endsWith("/actions/jobs/20/logs")) return new Response("Tests: 99 passed, 99 total");
@@ -357,5 +359,86 @@ describe("distinct workflow summary and evidence-detail scopes", () => {
   });
   it.each([undefined, 0, 1.5])("does not invent a missing or invalid attempt (%s)", (run_attempt) => {
     expect(normalizeWorkflowRun("owner/repo", { ...fixture, run_attempt }).runAttempt).toBeNull();
+  });
+});
+
+describe("bounded fallback job-log coverage", () => {
+  afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
+  const sha = "a".repeat(40);
+  const raw = { ...fixture, head_sha: sha, conclusion: "failure" };
+  const job = (id: number, extra: object = {}) => ({ id, name: "test", status: "completed", conclusion: "success", ...extra });
+  function mockLogs(jobs: object[], logs: Record<number, string | undefined>, total_count: number | null = jobs.length) {
+    vi.stubEnv("AGENTIQ_GITHUB_REPOSITORY", "owner/repo");
+    vi.stubEnv("SUPABASE_URL", "");
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith("/actions/runs/123456")) return Response.json(raw);
+      if (url.endsWith("/attempts/1/jobs?per_page=100")) return Response.json({ total_count, jobs });
+      const match = url.match(/\/actions\/jobs\/(\d+)\/logs$/);
+      if (match) return logs[Number(match[1])] === undefined ? new Response(null, { status: 404 }) : new Response(logs[Number(match[1])]);
+      if (url.endsWith("/commits/" + sha)) return Response.json({ sha, files: [{ filename: "src/file.ts", status: "modified", additions: 1, deletions: 0, changes: 1 }] });
+      throw new Error("Unexpected request: " + url);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+  it("does not score a passing candidate when another failed job's log is unavailable", async () => {
+    mockLogs([job(1), job(2, { conclusion: "failure" })], { 1: "Tests: 3 passed, 3 total" });
+    const detail = await getLiveRun("123456");
+    expect(detail.tests).toEqual({ total: 3, passed: 3, failed: 0 });
+    expect(detail.testEvidenceAvailable).toBe(false);
+    expect(detail.testAssessment).toBe("partial");
+    expect(detail.scoreStatus).toBe("provisional");
+    expect(detail.diffEvidenceAvailable).toBe(true);
+    expect(detail.evaluation.scoreExplanation.find(d => d.key === "tests")).toMatchObject({ available: false, appliedWeight: 0, contribution: 0, score: null });
+  });
+  it.each([
+    { label: "unparseable", jobs: [job(1), job(2)], logs: { 2: "No summary" }, count: 2 },
+    { label: "cap", jobs: Array.from({ length: 9 }, (_, i) => job(i + 1)), logs: Object.fromEntries(Array.from({ length: 8 }, (_, i) => [i + 1, "Tests: 1 passed, 1 total"])), count: 9 },
+    { label: "incomplete list", jobs: [job(1)], logs: {}, count: 101 },
+    { label: "missing total", jobs: [job(1)], logs: {}, count: null },
+    { label: "mismatched identity", jobs: [job(1), job(2, { run_attempt: 9 })], logs: {}, count: 2 },
+    { label: "duplicate IDs", jobs: [job(1), job(1)], logs: {}, count: 2 },
+    { label: "unfinished candidate", jobs: [job(1), job(2, { status: "in_progress" })], logs: {}, count: 2 },
+  ])("retains observed tests but excludes known $label fallback coverage", async ({ jobs, logs, count }) => {
+    const fetchMock = mockLogs(jobs, { ...logs, 1: "Tests: 1 failed, 2 passed, 3 total" }, count);
+    const detail = await getLiveRun("123456");
+    expect(detail.testAssessment).toBe("partial");
+    expect(detail.evidenceCoverage.tests).toBe(false);
+    expect(detail.evaluation.riskSignals.some(signal => signal.category === "test-regression")).toBe(true);
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith("/logs")).length).toBeLessThanOrEqual(8);
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith("/jobs/1/logs"))).toHaveLength(1);
+  });
+  it("keeps a complete observed candidate set scoreable", async () => {
+    mockLogs([job(1), job(2), job(3, { name: "deploy" })], { 1: "Tests: 3 passed, 3 total", 2: "Tests: 1 failed, 2 passed, 3 total" });
+    const detail = await getLiveRun("123456");
+    expect(detail.tests).toEqual({ total: 6, passed: 5, failed: 1 });
+    expect(detail.testAssessment).toBe("assessed");
+    expect(detail.testEvidenceAvailable).toBe(true);
+    expect(detail.scoreStatus).toBe("verified");
+  });
+  it("preserves the partial marker and observed tests when restoring an archived detail", async () => {
+    mockLogs([job(1), job(2)], { 1: "Tests: 1 failed, 2 passed, 3 total" });
+    const detail = await getLiveRun("123456");
+    const archived = { ...detail, scoreStatus: "verified", testEvidenceAvailable: true, testAssessment: "assessed" };
+    vi.stubEnv("SUPABASE_URL", "https://archive.example");
+    vi.stubEnv("SUPABASE_SERVICE_ROLE_KEY", "fixture-only");
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes("api.github.com")) return new Response(null, { status: 503 });
+      if (url.startsWith("https://archive.example/rest/v1/agentiq_run_details?select=detail")) return Response.json([{ detail: archived }]);
+      throw new Error("Unexpected request: " + url);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const restored = await getLiveRun("123456");
+    expect(restored).toMatchObject({ scoreStatus: "provisional", testEvidenceAvailable: false, testAssessment: "partial", diffEvidenceAvailable: true });
+    expect(restored.tests).toEqual(detail.tests);
+    expect(restored.evaluation.evidenceCoverage.tests).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+  it("does not call zero parsed logs partial observed evidence", async () => {
+    mockLogs([job(1)], {});
+    const detail = await getLiveRun("123456");
+    expect(detail.testAssessment).toBe("not-assessed");
+    expect(detail.tests.total).toBe(0);
+    expect(detail.testEvidenceAvailable).toBe(false);
   });
 });
