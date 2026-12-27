@@ -12,7 +12,7 @@ AgentIQ's first evaluator is deliberately deterministic. It does not ask an LLM 
 | Autonomy | 10% | Number of human interventions |
 | Safety | 10% | Whether the run required a rollback |
 
-The final score is the weighted sum of the available dimensions and is rounded to the nearest integer. When every dimension is available, the default weights sum to 100%. If test or diff evidence is missing, the evidence-aware evaluator excludes the unavailable dimension and renormalizes the remaining weights so the provisional score is still on a 0–100 scale.
+The final score is the weighted sum of the available dimensions and is rounded to the nearest integer. When every dimension is available, the default weights sum to 100%. If test evidence is missing or diff evidence is missing or explicitly incomplete, the evidence-aware evaluator excludes the unavailable dimension and renormalizes the remaining weights so the provisional score is still on a 0–100 scale.
 
 The run detail view exposes a **score explanation** for each dimension:
 
@@ -30,12 +30,16 @@ A reproducible baseline lets AgentIQ compare agents and model configurations wit
 
 ## Missing evidence
 
-The low-level `evaluateAgentRun` helper retains a neutral test score of 50 when the caller supplies no test cases. Production evidence-based evaluation is stricter: a test score is considered available only when a parsed `test-suite` report is attached, and a safety score is considered available only when code-diff evidence is attached.
+The low-level `evaluateAgentRun` helper retains a neutral test score of 50 when the caller supplies no test cases. Production evidence-based evaluation is stricter: a test score is considered available only when a parsed `test-suite` report is attached, and a safety score is considered available only when code-diff evidence is attached and no diff is explicitly marked truncated.
 
-If either evidence source is absent, AgentIQ marks the overall result **provisional**, lists the missing evidence, and excludes the unavailable dimension from the weighted sum. The remaining weights are renormalized to 100% for the displayed provisional score. The missing dimension is displayed as unavailable—not as a pass, zero, or a safe result. Scores with different evidence coverage should not be compared as if they had equal confidence. A result is marked verified only when both a parsed test report and code-diff evidence are attached; this label means the required evidence dimensions are present, not that the code is guaranteed correct or safe.
+If either evidence source is absent or the file list is incomplete, AgentIQ marks the overall result **provisional**, lists the missing evidence, and excludes the unavailable dimension from the weighted sum. The remaining weights are renormalized to 100% for the displayed provisional score. The missing dimension is displayed as unavailable—not as a pass, zero, or a safe result. Scores with different evidence coverage should not be compared as if they had equal confidence. A result is marked verified only when both a parsed test report and non-truncated code-diff evidence are attached; this label means the required evidence dimensions are present, not that the code is guaranteed correct or safe.
 
 When cost is unavailable, no cost penalty is applied.
 
 ## Next step
 
 The next ingestion layer should map real GitHub Actions, pull-request, and coding-agent telemetry into the AgentRun schema without coupling the scoring engine to GitHub.
+
+### Bounded GitHub commit files
+
+The live run reader deliberately retains a single bounded commit-file response. GitHub documents [pagination beyond 300 files](https://docs.github.com/en/rest/commits/commits#get-a-commit); a response of 300 or more is conservatively treated as partial, even if the actual commit contains exactly 300 files. The safety dimension is not scored, but observed sensitive paths and other risks remain visible. A missing or malformed file array or a mismatched commit SHA is not an empty successful diff. Archived run details that already carry the truncation marker are re-evaluated on read without rewriting the archive. This measures the observed commit file list, not an entire pull request, full patch audit, or assurance that code is safe.
