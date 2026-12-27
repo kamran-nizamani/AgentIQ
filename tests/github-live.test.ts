@@ -264,3 +264,65 @@ describe("attempt-pinned job and fallback log evidence", () => {
     expect(fetchMock.mock.calls.some(([url]) => url.endsWith("/actions/runs/123456/jobs?per_page=100"))).toBe(false);
   });
 });
+
+describe("bounded commit file-list evidence", () => {
+  afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
+  const sha = "a".repeat(40);
+  const raw = { ...fixture, head_sha: sha };
+  const file = { filename: ".env.production", status: "modified", additions: 1, deletions: 0, changes: 1 };
+  function mockCommit(commit: object) {
+    vi.stubEnv("AGENTIQ_GITHUB_REPOSITORY", "owner/repo");
+    vi.stubEnv("SUPABASE_URL", "");
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/actions/runs/123456")) return Response.json(raw);
+      if (url.endsWith("/actions/runs/123456/attempts/1/jobs?per_page=100")) return Response.json({ total_count: 1, jobs: [{ id: 99, name: "test", status: "completed", conclusion: "success" }] });
+      if (url.endsWith("/actions/jobs/99/logs")) return new Response("Tests: 3 passed, 3 total");
+      if (url.endsWith("/commits/" + sha)) return Response.json(commit);
+      throw new Error("Unexpected request: " + url);
+    }));
+  }
+  it("does not score safety for a capped file list while retaining observed sensitive paths", async () => {
+    mockCommit({ sha, files: [file, ...Array.from({length: 299}, (_, i) => ({ ...file, filename: `src/file-${i}.ts` }))] });
+    const result = await getLiveRun("123456");
+    expect(result.tests.total).toBe(3);
+    expect(result.scoreStatus).toBe("provisional");
+    expect(result.diffEvidenceAvailable).toBe(false);
+    expect(result.riskAssessment).toBe("partial");
+    expect(result.evidenceCoverage.missing).toContain("Complete code diff");
+    expect(result.evaluation.riskSignals.some(signal => signal.category === "sensitive-file")).toBe(true);
+  });
+  it("re-evaluates a historical falsely verified partial diff when GitHub is unavailable", async () => {
+    mockCommit({ sha, files: [file, ...Array.from({length: 299}, (_, i) => ({ ...file, filename: `src/file-${i}.ts` }))] });
+    const detail = await getLiveRun("123456");
+    const archived = { ...detail, scoreStatus: "verified", diffEvidenceAvailable: true, riskAssessment: "assessed", evidenceCoverage: { ...detail.evidenceCoverage, safety: true, provisional: false, missing: [] } };
+    vi.stubEnv("SUPABASE_URL", "https://archive.example");
+    vi.stubEnv("SUPABASE_SERVICE_ROLE_KEY", "fixture-only");
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes("api.github.com")) return new Response(null, { status: 503 });
+      if (url.startsWith("https://archive.example/rest/v1/agentiq_run_details?select=detail")) return Response.json([{ detail: archived }]);
+      throw new Error("Unexpected request: " + url);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const restored = await getLiveRun("123456");
+    expect(restored.scoreStatus).toBe("provisional");
+    expect(restored.riskAssessment).toBe("partial");
+    expect(restored.diffEvidenceAvailable).toBe(false);
+    expect(restored.evaluation.evidenceCoverage.safety).toBe(false);
+    expect(restored.riskCount).toBe(detail.riskCount);
+    expect(fetchMock).toHaveBeenCalledTimes(2); // no archive writes
+  });
+  it("keeps a complete matching file list scoreable", async () => {
+    mockCommit({ sha, files: [file] });
+    const result = await getLiveRun("123456");
+    expect(result.diffEvidenceAvailable).toBe(true);
+    expect(result.riskAssessment).toBe("assessed");
+    expect(result.scoreStatus).toBe("verified");
+  });
+  it.each([{ sha }, { sha: "b".repeat(40), files: [file] }, { sha, files: [file, file] }])("rejects malformed or mismatched commit responses", async (commit) => {
+    mockCommit(commit);
+    const result = await getLiveRun("123456");
+    expect(result.diffEvidenceAvailable).toBe(false);
+    expect(result.riskAssessment).toBe("not-assessed");
+    expect(result.evidence.evidence.some(item => item.kind === "diff")).toBe(false);
+  });
+});
