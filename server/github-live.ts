@@ -53,6 +53,9 @@ type GitHubCommitApi = {
 
 export type LiveRunRecord = {
   runId: string;
+  /** Optional for snapshots created before evidence scope was recorded. */
+  evidenceScope?: "workflow-summary" | "run-detail";
+  runAttempt?: number | null;
   repository: string;
   score: number;
   grade: string;
@@ -228,6 +231,8 @@ export function normalizeWorkflowRun(repository: string, raw: GitHubRunApi, jobs
   const diffEvidenceAvailable = evidence.evidence.some((item) => item.kind === "diff");
   const record: LiveRunRecord = {
     runId: String(raw.id),
+    evidenceScope: "workflow-summary",
+    runAttempt: typeof raw.run_attempt === "number" && Number.isSafeInteger(raw.run_attempt) && raw.run_attempt > 0 ? raw.run_attempt : null,
     repository,
     score: evaluation.evaluation.score,
     grade: evaluation.evaluation.grade,
@@ -278,7 +283,7 @@ export async function listLiveRuns(options: { limit: number; offset: number }): 
     return summary;
   });
   let storage: "supabase" | "github-live" | "unavailable" = durableStorageConfigured() ? "supabase" : "github-live";
-  let note = "Workflow runs are read live from GitHub Actions.";
+  let note = "Workflow summaries use metadata only; opening a run evaluates separately collected evidence.";
   let data = pageSummaries.slice(withinPageOffset, withinPageOffset + options.limit);
   let total = payload.total_count;
   if (durableStorageConfigured()) {
@@ -286,13 +291,13 @@ export async function listLiveRuns(options: { limit: number; offset: number }): 
       await saveRunSummaries(repository, pageSummaries);
       const archived = await listStoredRunSummaries({ repository, limit: options.limit, offset: options.offset });
       if (archived.data.length > 0 || options.offset === 0) { data = archived.data; total = archived.total; }
-      note = "Workflow runs are synced from GitHub Actions and archived in Supabase Postgres. Opening a run stores its full evidence snapshot. Historical archive records survive Vercel deployments.";
+      note = "Workflow summaries use metadata only and are archived in Supabase Postgres. Opening a run separately evaluates available evidence and stores its detail snapshot. Historical archive records may not record scope.";
     } catch {
       storage = "unavailable";
-      note = "GitHub Actions is live. Durable storage is configured but unavailable; this response uses live GitHub data and may not be archived.";
+      note = "GitHub Actions metadata summaries are live. Durable storage is configured but unavailable; these summaries may not be archived.";
     }
   } else {
-    note = "Workflow runs are live from GitHub Actions. Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY plus the SQL migration to enable durable history.";
+    note = "Workflow summaries are live GitHub Actions metadata; opening a run collects additional evidence separately. Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY plus the SQL migration to enable durable history.";
   }
   return {
     data,
@@ -515,7 +520,7 @@ export async function getLiveRun(runId: string): Promise<LiveRunRecord & { evide
   if (artifactEvidence.status !== "verified" && artifactEvidence.errors.length) {
     normalized.recommendations = [...normalized.recommendations, "Evidence artifact " + artifactEvidence.status + ": " + artifactEvidence.errors.join(" ")];
   }
-  const detail = { ...normalized, jobs };
+  const detail: LiveRunDetail = { ...normalized, evidenceScope: "run-detail", jobs };
   if (durableStorageConfigured()) {
     try { await saveRunDetail(repository, runId, detail, normalized.storedAt); }
     catch { /* transient archive failures must not break live details */ }

@@ -78,6 +78,26 @@ describe("Supabase durable storage adapter", () => {
     expect(String(fetchMock.mock.calls[0][0])).toContain("limit=20&offset=0");
   });
 
+  it("roundtrips new summary provenance without filling in legacy scope or attempt", async () => {
+    vi.stubEnv("SUPABASE_URL", "https://example.supabase.co");
+    vi.stubEnv("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key");
+    const current: LiveRunRecord = { ...summary, runId: "124", evidenceScope: "workflow-summary", runAttempt: 2 };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(Response.json([
+        { summary: current, stored_at: current.storedAt },
+        { summary, stored_at: summary.storedAt },
+      ]));
+    vi.stubGlobal("fetch", fetchMock);
+    await saveRunSummaries(current.repository, [current]);
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(String(init.body))[0].summary).toMatchObject({ evidenceScope: "workflow-summary", runAttempt: 2 });
+    const { data } = await listStoredRunSummaries({ repository: current.repository, limit: 2, offset: 0 });
+    expect(data[0]).toMatchObject({ runId: "124", evidenceScope: "workflow-summary", runAttempt: 2 });
+    expect(data[1].evidenceScope).toBeUndefined();
+    expect(data[1].runAttempt).toBeUndefined();
+  });
+
   it("stores and retrieves detailed evidence snapshots", async () => {
     vi.stubEnv("SUPABASE_URL", "https://example.supabase.co");
     vi.stubEnv("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key");

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getLiveRun, normalizeWorkflowRun, type GitHubRunApi } from "../server/github-live.js";
+import { getLiveRun, listLiveRuns, normalizeWorkflowRun, type GitHubRunApi } from "../server/github-live.js";
 
 const fixture: GitHubRunApi = {
   id: 123456,
@@ -22,6 +22,8 @@ describe("live GitHub Actions normalization", () => {
   it("creates a deterministic evidence-based score for a successful workflow", () => {
     const result = normalizeWorkflowRun("kamran-nizamani/AgentIQ", fixture);
     expect(result.runId).toBe("123456");
+    expect(result.evidenceScope).toBe("workflow-summary");
+    expect(result.runAttempt).toBe(1);
     expect(result.outcome).toBe("success");
     expect(result.tests.total).toBe(0);
     expect(result.testEvidenceAvailable).toBe(false);
@@ -324,5 +326,36 @@ describe("bounded commit file-list evidence", () => {
     expect(result.diffEvidenceAvailable).toBe(false);
     expect(result.riskAssessment).toBe("not-assessed");
     expect(result.evidence.evidence.some(item => item.kind === "diff")).toBe(false);
+  });
+});
+
+describe("distinct workflow summary and evidence-detail scopes", () => {
+  afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
+  it("labels the metadata-only list without fetching per-run evidence and independently evaluates the detail", async () => {
+    const sha = "a".repeat(40);
+    const raw = { ...fixture, head_sha: sha, run_attempt: 2, conclusion: "failure" };
+    vi.stubEnv("AGENTIQ_GITHUB_REPOSITORY", "owner/repo");
+    vi.stubEnv("SUPABASE_URL", "");
+    const fetchMock = vi.fn(async (input: string) => {
+      if (input.endsWith("/actions/runs?per_page=100&page=1")) return Response.json({ total_count: 1, workflow_runs: [raw] });
+      if (input.endsWith("/actions/runs/123456")) return Response.json(raw);
+      if (input.endsWith("/attempts/2/jobs?per_page=100")) return Response.json({ total_count: 1, jobs: [{ id: 99, name: "test", status: "completed", conclusion: "failure" }] });
+      if (input.endsWith("/actions/jobs/99/logs")) return new Response("Tests: 1 failed, 2 passed, 3 total");
+      if (input.endsWith("/commits/" + sha)) return Response.json({ sha, files: [{ filename: ".env.production", status: "modified", additions: 1, deletions: 0, changes: 1 }] });
+      throw new Error("Unexpected request: " + input);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { data: [summary] } = await listLiveRuns({ limit: 100, offset: 0 });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(summary).toMatchObject({ evidenceScope: "workflow-summary", runAttempt: 2, commitSha: sha, scoreStatus: "provisional", testEvidenceAvailable: false, diffEvidenceAvailable: false });
+    const detail = await getLiveRun("123456");
+    expect(detail).toMatchObject({ evidenceScope: "run-detail", runAttempt: 2, commitSha: sha, scoreStatus: "verified", testEvidenceAvailable: true, diffEvidenceAvailable: true });
+    expect(detail.score).not.toBe(summary.score);
+    expect(summary.evidenceScope).toBe("workflow-summary");
+    expect(summary.testEvidenceAvailable).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+  it.each([undefined, 0, 1.5])("does not invent a missing or invalid attempt (%s)", (run_attempt) => {
+    expect(normalizeWorkflowRun("owner/repo", { ...fixture, run_attempt }).runAttempt).toBeNull();
   });
 });
