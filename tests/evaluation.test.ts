@@ -83,3 +83,16 @@ it("excludes a truncated file list from safety scoring but preserves observed ri
   expect(result.scoreExplanation.find(dimension => dimension.key === "safety")).toMatchObject({ available: false, appliedWeight: 0, contribution: 0, score: null });
   expect(result.riskSignals).toEqual(expect.arrayContaining([expect.objectContaining({ category: "sensitive-file", severity: "critical" })]));
 });
+
+it("excludes partial fallback tests while retaining observed failed tests", () => {
+  const suite = ingestTestEvidence({ framework: "vitest", total: 10, passed: 8, failed: 2, sourceId: "partial-logs" });
+  suite.data.jobLogCoveragePartial = true;
+  const result = evaluateEvidence(createEvidenceBundle([
+    workflowEvidence(), suite,
+    ingestGitDiffEvidence({ baseCommit: "base", headCommit: "head", filesChanged: 1, linesAdded: 1, linesDeleted: 0, sourceId: "diff" }),
+  ]), { ...run, tests: { total: 10, passed: 8, failed: 2 } });
+  expect(result.scoreStatus).toBe("provisional");
+  expect(result.evidenceCoverage).toMatchObject({ safety: true, tests: false, missing: ["Complete fallback job-log evidence"] });
+  expect(result.scoreExplanation.find(d => d.key === "tests")).toMatchObject({ available: false, appliedWeight: 0, contribution: 0, score: null });
+  expect(result.riskSignals).toEqual(expect.arrayContaining([expect.objectContaining({ category: "test-regression" })]));
+});
