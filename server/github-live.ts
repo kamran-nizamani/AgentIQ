@@ -78,7 +78,7 @@ export type LiveRunRecord = {
   evidenceKinds: string[];
   testEvidenceAvailable: boolean;
   diffEvidenceAvailable: boolean;
-  riskAssessment: "not-assessed" | "assessed";
+  riskAssessment: "not-assessed" | "partial" | "assessed";
   scoreStatus: "verified" | "provisional";
   evidenceCoverage: { tests: boolean; safety: boolean; availableWeight: number; provisional: boolean; missing: string[] };
   artifactEvidence?: { status: "verified" | "unavailable" | "rejected"; errors: string[]; collectorRunId: string | null; repository: string | null; workflowRunId: string | null; commitSha: string | null; testSummary?: { framework: string; total: number; passed: number; failed: number; skipped: number } };
@@ -320,7 +320,12 @@ async function collectCommitEvidence(repository: string, raw: GitHubRunApi, evid
   if (!raw.head_sha || !/^[a-f0-9]{7,40}$/i.test(raw.head_sha)) return;
   try {
     const commit = await githubGet<GitHubCommitApi>("/repos/" + repository + "/commits/" + raw.head_sha);
-    const files = Array.isArray(commit.files) ? commit.files : [];
+    // A missing, mismatched or malformed response is not a zero-file diff.
+    if (commit.sha !== raw.head_sha || !Array.isArray(commit.files) ||
+        commit.files.some(file => !file || typeof file.filename !== "string" || !file.filename ||
+          typeof file.status !== "string" || ![file.additions, file.deletions, file.changes].every(n => Number.isSafeInteger(n) && n >= 0)) ||
+        new Set(commit.files.map(file => file.filename)).size !== commit.files.length) return;
+    const files = commit.files;
     const sensitiveFiles = files
       .map((file) => ({ path: file.filename, severity: classifySensitivePath(file.filename) }))
       .filter((file): file is { path: string; severity: "critical" | "high" } => file.severity !== null);
@@ -436,6 +441,30 @@ async function collectAttemptJobs(repository: string, raw: GitHubRunApi): Promis
   }
 }
 
+// Historical details may already contain the truncation marker from older
+// versions. Re-evaluate those snapshots before returning an offline fallback.
+type LiveRunDetail = LiveRunRecord & { evidence: EvidenceBundle; evaluation: ReturnType<typeof evaluateEvidence>; jobs: GitHubJobApi[] };
+function enforceArchivedDiffCoverage(detail: LiveRunDetail): LiveRunDetail {
+  if (!detail.evidence?.evidence?.some(item => item.kind === "diff" && item.data.fileListTruncated === true)) return detail;
+  const run = evidenceBundleToAgentRun(detail.evidence);
+  run.taskOutcome = detail.outcome;
+  run.execution.durationMs = detail.durationMs;
+  const evaluation = evaluateEvidence(detail.evidence, run);
+  return {
+    ...detail,
+    score: evaluation.evaluation.score,
+    grade: evaluation.evaluation.grade,
+    breakdown: evaluation.evaluation.breakdown,
+    scoreStatus: evaluation.scoreStatus,
+    evidenceCoverage: evaluation.evidenceCoverage,
+    diffEvidenceAvailable: false,
+    riskAssessment: "partial",
+    riskCount: evaluation.riskSignals.length,
+    recommendations: [...new Set([...evaluation.evaluation.recommendations, ...detail.recommendations])],
+    evaluation,
+  };
+}
+
 export async function getLiveRun(runId: string): Promise<LiveRunRecord & { evidence: EvidenceBundle; evaluation: ReturnType<typeof evaluateEvidence>; jobs: GitHubJobApi[] }> {
   if (!/^\d+$/.test(runId)) throw new GitHubLiveError("Run ID must be a numeric GitHub Actions run ID.", 400);
   const repository = configuredRepository();
@@ -445,7 +474,7 @@ export async function getLiveRun(runId: string): Promise<LiveRunRecord & { evide
     if (durableStorageConfigured()) {
       try {
         const archived = await getStoredRunDetail(repository, runId);
-        if (archived && typeof archived === "object") return archived as LiveRunRecord & { evidence: EvidenceBundle; evaluation: ReturnType<typeof evaluateEvidence>; jobs: GitHubJobApi[] };
+        if (archived && typeof archived === "object") return enforceArchivedDiffCoverage(archived as LiveRunDetail);
       } catch { /* preserve the original GitHub error if the archive is unavailable */ }
     }
     throw error;
@@ -477,8 +506,9 @@ export async function getLiveRun(runId: string): Promise<LiveRunRecord & { evide
   normalized.recommendations = [...refreshedEvaluation.evaluation.recommendations, ...jobNotes];
   normalized.evidenceKinds = normalized.evidence.evidence.map((item) => item.kind);
   normalized.testEvidenceAvailable = normalized.evidence.evidence.some((item) => item.kind === "test-suite");
-  normalized.diffEvidenceAvailable = normalized.evidence.evidence.some((item) => item.kind === "diff");
-  normalized.riskAssessment = normalized.diffEvidenceAvailable ? "assessed" : "not-assessed";
+  normalized.diffEvidenceAvailable = refreshedEvaluation.evidenceCoverage.safety;
+  normalized.riskAssessment = normalized.diffEvidenceAvailable ? "assessed" :
+    normalized.evidence.evidence.some((item) => item.kind === "diff") ? "partial" : "not-assessed";
   normalized.scoreStatus = refreshedEvaluation.scoreStatus;
   normalized.evidenceCoverage = refreshedEvaluation.evidenceCoverage;
   normalized.evaluation = refreshedEvaluation;
