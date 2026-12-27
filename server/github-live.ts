@@ -80,6 +80,8 @@ export type LiveRunRecord = {
   recommendations: string[];
   evidenceKinds: string[];
   testEvidenceAvailable: boolean;
+  /** Optional for older snapshots; partial counts are observations, not a score. */
+  testAssessment?: "not-assessed" | "partial" | "assessed";
   diffEvidenceAvailable: boolean;
   riskAssessment: "not-assessed" | "partial" | "assessed";
   scoreStatus: "verified" | "provisional";
@@ -145,8 +147,9 @@ async function githubGetText(path: string): Promise<string> {
   return new TextDecoder().decode(bytes).slice(-2_000_000);
 }
 
-async function collectTestEvidence(repository: string, raw: GitHubRunApi, jobs: GitHubJobApi[], evidence: EvidenceBundle): Promise<void> {
-  const candidates = jobs.filter((job) => job.status === "completed" && /test|ci/i.test(job.name)).slice(0, 8);
+async function collectTestEvidence(repository: string, raw: GitHubRunApi, jobs: GitHubJobApi[], evidence: EvidenceBundle, jobsComplete: boolean): Promise<void> {
+  const named = jobs.filter(job => /test|ci/i.test(job.name));
+  const candidates = named.filter(job => job.status === "completed").slice(0, 8);
   const summaries = await Promise.all(candidates.map(async (job) => {
     try {
       const log = await githubGetText("/repos/" + repository + "/actions/jobs/" + job.id + "/logs");
@@ -168,7 +171,12 @@ async function collectTestEvidence(repository: string, raw: GitHubRunApi, jobs: 
       return null;
     }
   }));
-  for (const summary of summaries) if (summary) evidence.evidence.push(summary);
+  const partial = !jobsComplete || named.length !== candidates.length || summaries.some(summary => !summary);
+  for (const summary of summaries) {
+    if (!summary) continue;
+    summary.data.jobLogCoveragePartial = partial;
+    evidence.evidence.push(summary);
+  }
 }
 
 function toWorkflowSnapshot(raw: GitHubRunApi): GitHubWorkflowRunSnapshot {
@@ -257,6 +265,7 @@ export function normalizeWorkflowRun(repository: string, raw: GitHubRunApi, jobs
     recommendations: evaluation.evaluation.recommendations,
     evidenceKinds: evidence.evidence.map((item) => item.kind),
     testEvidenceAvailable,
+    testAssessment: testEvidenceAvailable ? "assessed" : "not-assessed",
     diffEvidenceAvailable,
     riskAssessment: diffEvidenceAvailable ? "assessed" : "not-assessed",
     scoreStatus: evaluation.scoreStatus,
@@ -422,35 +431,45 @@ async function collectArtifactTestEvidence(repository: string, raw: GitHubRunApi
 
 /** Bind jobs to the attempt observed in the run metadata, not GitHub's moving
  * latest-attempt listing. Do not fall back to unbound logs after an error. */
-async function collectAttemptJobs(repository: string, raw: GitHubRunApi): Promise<{ jobs: GitHubJobApi[]; notes: string[] }> {
+async function collectAttemptJobs(repository: string, raw: GitHubRunApi): Promise<{ jobs: GitHubJobApi[]; notes: string[]; complete: boolean }> {
   const attempt = raw.run_attempt;
   if (typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1) {
-    return { jobs: [], notes: ["Job evidence unavailable because the workflow run attempt is unknown."] };
+    return { jobs: [], complete: false, notes: ["Job evidence unavailable because the workflow run attempt is unknown."] };
   }
   try {
     const path = "/repos/" + repository + "/actions/runs/" + raw.id + "/attempts/" + attempt + "/jobs?per_page=100";
     const payload = await githubGet<GitHubJobsResponse>(path);
-    if (!Array.isArray(payload.jobs)) return { jobs: [], notes: ["Job evidence unavailable: invalid attempt job response."] };
+    if (!Array.isArray(payload.jobs)) return { jobs: [], complete: false, notes: ["Job evidence unavailable: invalid attempt job response."] };
     // The attempt-scoped API establishes the association. When GitHub also
     // supplies identity fields, discard any explicitly mismatched job.
-    const jobs = payload.jobs.filter(job => job && Number.isSafeInteger(job.id) && job.id > 0 &&
+    const matching = payload.jobs.filter(job => job && Number.isSafeInteger(job.id) && job.id > 0 && typeof job.name === "string" && typeof job.status === "string" &&
       (job.run_id === undefined || job.run_id === raw.id) &&
       (job.run_attempt === undefined || job.run_attempt === attempt) &&
       (job.head_sha === undefined || job.head_sha === raw.head_sha));
+    const seen = new Set<number>();
+    const jobs = matching.filter(job => {
+      if (seen.has(job.id)) return false;
+      seen.add(job.id);
+      return true;
+    });
     const notes: string[] = [];
-    if (jobs.length !== payload.jobs.length) notes.push("Excluded jobs with mismatched run, attempt, commit or invalid identity.");
+    if (jobs.length !== payload.jobs.length) notes.push("Excluded jobs with mismatched run, attempt, commit, duplicate IDs or invalid identity.");
     if (payload.total_count > payload.jobs.length) notes.push("Job evidence is limited to the first 100 jobs of the observed attempt.");
-    return { jobs, notes };
+    const countMatches = Number.isSafeInteger(payload.total_count) && payload.total_count === payload.jobs.length;
+    if (!countMatches && !(payload.total_count > payload.jobs.length)) notes.push("Attempt job-list completeness could not be established.");
+    return { jobs, notes, complete: countMatches && jobs.length === payload.jobs.length };
   } catch {
-    return { jobs: [], notes: ["Job evidence unavailable for observed workflow attempt " + attempt + "."] };
+    return { jobs: [], complete: false, notes: ["Job evidence unavailable for observed workflow attempt " + attempt + "."] };
   }
 }
 
-// Historical details may already contain the truncation marker from older
-// versions. Re-evaluate those snapshots before returning an offline fallback.
+// Re-evaluate archived details carrying explicit partial-coverage markers.
+// Older evidence without a marker is not retroactively classified.
 type LiveRunDetail = LiveRunRecord & { evidence: EvidenceBundle; evaluation: ReturnType<typeof evaluateEvidence>; jobs: GitHubJobApi[] };
-function enforceArchivedDiffCoverage(detail: LiveRunDetail): LiveRunDetail {
-  if (!detail.evidence?.evidence?.some(item => item.kind === "diff" && item.data.fileListTruncated === true)) return detail;
+function enforceArchivedCoverage(detail: LiveRunDetail): LiveRunDetail {
+  const partialDiff = detail.evidence?.evidence?.some(item => item.kind === "diff" && item.data.fileListTruncated === true);
+  const partialTests = detail.evidence?.evidence?.some(item => item.kind === "test-suite" && item.data.jobLogCoveragePartial === true);
+  if (!partialDiff && !partialTests) return detail;
   const run = evidenceBundleToAgentRun(detail.evidence);
   run.taskOutcome = detail.outcome;
   run.execution.durationMs = detail.durationMs;
@@ -462,8 +481,10 @@ function enforceArchivedDiffCoverage(detail: LiveRunDetail): LiveRunDetail {
     breakdown: evaluation.evaluation.breakdown,
     scoreStatus: evaluation.scoreStatus,
     evidenceCoverage: evaluation.evidenceCoverage,
-    diffEvidenceAvailable: false,
-    riskAssessment: "partial",
+    testEvidenceAvailable: evaluation.evidenceCoverage.tests,
+    testAssessment: partialTests ? "partial" : detail.testAssessment,
+    diffEvidenceAvailable: evaluation.evidenceCoverage.safety,
+    riskAssessment: partialDiff ? "partial" : detail.riskAssessment,
     riskCount: evaluation.riskSignals.length,
     recommendations: [...new Set([...evaluation.evaluation.recommendations, ...detail.recommendations])],
     evaluation,
@@ -479,19 +500,19 @@ export async function getLiveRun(runId: string): Promise<LiveRunRecord & { evide
     if (durableStorageConfigured()) {
       try {
         const archived = await getStoredRunDetail(repository, runId);
-        if (archived && typeof archived === "object") return enforceArchivedDiffCoverage(archived as LiveRunDetail);
+        if (archived && typeof archived === "object") return enforceArchivedCoverage(archived as LiveRunDetail);
       } catch { /* preserve the original GitHub error if the archive is unavailable */ }
     }
     throw error;
   }
-  const { jobs, notes: jobNotes } = await collectAttemptJobs(repository, raw);
+  const { jobs, notes: jobNotes, complete: jobsComplete } = await collectAttemptJobs(repository, raw);
   const normalized = normalizeWorkflowRun(repository, raw, jobs);
   for (const item of normalized.evidence.evidence) {
     if (item.kind === "workflow-job") item.data.runAttempt = raw.run_attempt;
   }
   const artifactEvidence = await collectArtifactTestEvidence(repository, raw, normalized.evidence);
   normalized.artifactEvidence = artifactEvidence;
-  if (artifactEvidence.status !== "verified") await collectTestEvidence(repository, raw, jobs, normalized.evidence);
+  if (artifactEvidence.status !== "verified") await collectTestEvidence(repository, raw, jobs, normalized.evidence, jobsComplete);
   await collectCommitEvidence(repository, raw, normalized.evidence);
   const refreshedRun = evidenceBundleToAgentRun(normalized.evidence);
   refreshedRun.id = String(raw.id);
@@ -510,7 +531,9 @@ export async function getLiveRun(runId: string): Promise<LiveRunRecord & { evide
   normalized.breakdown = refreshedEvaluation.evaluation.breakdown;
   normalized.recommendations = [...refreshedEvaluation.evaluation.recommendations, ...jobNotes];
   normalized.evidenceKinds = normalized.evidence.evidence.map((item) => item.kind);
-  normalized.testEvidenceAvailable = normalized.evidence.evidence.some((item) => item.kind === "test-suite");
+  normalized.testEvidenceAvailable = refreshedEvaluation.evidenceCoverage.tests;
+  normalized.testAssessment = normalized.testEvidenceAvailable ? "assessed" :
+    normalized.evidence.evidence.some(item => item.kind === "test-suite") ? "partial" : "not-assessed";
   normalized.diffEvidenceAvailable = refreshedEvaluation.evidenceCoverage.safety;
   normalized.riskAssessment = normalized.diffEvidenceAvailable ? "assessed" :
     normalized.evidence.evidence.some((item) => item.kind === "diff") ? "partial" : "not-assessed";
