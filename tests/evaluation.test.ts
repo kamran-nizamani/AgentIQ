@@ -68,3 +68,18 @@ describe("evidence-aware evaluation", () => {
     expect(report.evidenceCoverage.missing).toEqual(["Code diff"]);
   });
 });
+
+it("excludes a truncated file list from safety scoring but preserves observed risks", () => {
+  const diff = ingestGitDiffEvidence({ baseCommit: "base", headCommit: "head", filesChanged: 300, linesAdded: 300, linesDeleted: 0, sourceId: "partial-diff" });
+  diff.data.fileListTruncated = true;
+  diff.data.sensitiveFiles = [{ path: ".env.production", severity: "critical" }];
+  const result = evaluateEvidence(createEvidenceBundle([
+    workflowEvidence(),
+    ingestTestEvidence({ framework: "vitest", total: 10, passed: 10, failed: 0, sourceId: "tests" }),
+    diff,
+  ]), { ...run, tests: { total: 10, passed: 10, failed: 0 }, changes: { filesChanged: 300, linesAdded: 300, linesDeleted: 0 } });
+  expect(result.scoreStatus).toBe("provisional");
+  expect(result.evidenceCoverage).toMatchObject({ safety: false, tests: true, missing: ["Complete code diff"] });
+  expect(result.scoreExplanation.find(dimension => dimension.key === "safety")).toMatchObject({ available: false, appliedWeight: 0, contribution: 0, score: null });
+  expect(result.riskSignals).toEqual(expect.arrayContaining([expect.objectContaining({ category: "sensitive-file", severity: "critical" })]));
+});
