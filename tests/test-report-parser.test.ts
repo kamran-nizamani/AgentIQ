@@ -1,4 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
 import { parseTestReport } from "../src/test-report-parser.js";
 
 describe("parseTestReport", () => {
@@ -70,6 +75,65 @@ describe("parseTestReport", () => {
       numTotalTests: 5, numPassedTests: 2, numFailedTests: 0,
       numPendingTests: 1, numTodoTests: 2,
     }), "vitest-json")).toMatchObject({ total: 5, passed: 2, failed: 0, skipped: 3, warnings: [] });
+  });
+
+  it("rejects supplied malformed optional Jest/Vitest counts rather than treating them as zero", () => {
+    for (const format of ["jest-json", "vitest-json"] as const) {
+      for (const key of ["numPendingTests", "numTodoTests"]) {
+        for (const value of [-1, 1.5, null, false, "", "invalid"]) {
+          expect(() => parseTestReport(JSON.stringify({
+            numTotalTests: 1, numPassedTests: 1, numFailedTests: 0, [key]: value,
+          }), format), `${format}: ${key}=${JSON.stringify(value)}`).toThrow(/invalid.*count/i);
+        }
+      }
+    }
+  });
+
+  it("rejects supplied malformed optional pytest counts instead of losing failure signals", () => {
+    for (const key of ["failed", "error", "skipped", "xfailed"]) {
+      for (const value of [-1, 1.5, null, false, "", "invalid"]) {
+        expect(() => parseTestReport(JSON.stringify({
+          summary: { total: 1, passed: 1, [key]: value },
+        }), "pytest-json"), `${key}=${JSON.stringify(value)}`).toThrow(/invalid.*count/i);
+      }
+    }
+  });
+
+  it("preserves absent optional counts and explicit numeric zero", () => {
+    expect(parseTestReport('{"numTotalTests":1,"numPassedTests":1,"numFailedTests":0}', "vitest-json"))
+      .toMatchObject({ passed: 1, failed: 0, skipped: 0, warnings: [] });
+    expect(parseTestReport('{"summary":{"total":1,"passed":1,"failed":0,"error":"0","skipped":0,"xfailed":0}}', "pytest-json"))
+      .toMatchObject({ passed: 1, failed: 0, skipped: 0, warnings: [] });
+  });
+
+  it("does not publish CI evidence from a report with a malformed supplied count", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentiq-report-"));
+    const script = fileURLToPath(new URL("../scripts/write-ci-evidence.ts", import.meta.url));
+    const artifact = join(dir, "agentiq-evidence.json");
+    const env = {
+      PATH: process.env.PATH, GITHUB_REPOSITORY: "fixture/example",
+      GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
+      GITHUB_SHA: "fixture-sha", GITHUB_WORKFLOW: "CI",
+    };
+    const run = (pending: number) => {
+      writeFileSync(join(dir, "test-results.json"), JSON.stringify({
+        numTotalTests: 1, numPassedTests: 1, numFailedTests: 0, numPendingTests: pending,
+      }));
+      return spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), script],
+        { cwd: dir, env, encoding: "utf8", timeout: 10_000 });
+    };
+    try {
+      const malformed = run(-1);
+      expect(malformed.error).toBeUndefined();
+      expect(malformed.status).not.toBe(0);
+      expect(existsSync(artifact)).toBe(false);
+      const valid = run(0);
+      expect(valid.status, valid.stderr).toBe(0);
+      expect(JSON.parse(readFileSync(artifact, "utf8")).evidence[1].data)
+        .toMatchObject({ total: 1, passed: 1, failed: 0, skipped: 0, runAttempt: 1 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("enforces a 5 MiB input limit", () => {
