@@ -558,6 +558,8 @@ Goal: turn real agent execution evidence into canonical `AgentRun` objects.
 - [x] Coverage evidence.
 - [x] Failure classification.
 
+For Jest/Vitest and pytest JSON reports, omitted optional outcome counters are treated as zero, but a supplied invalid count (negative, fractional, null, boolean, or nonnumeric) is rejected. The original CI evidence writer refuses such a report instead of emitting a reconciled-looking artifact. This validates observed counts, not whether the upstream reporter ran every intended test.
+
 ### Exit criteria
 
 A GitHub Actions run should be convertible into a valid canonical `AgentRun` without changing the evaluator.
