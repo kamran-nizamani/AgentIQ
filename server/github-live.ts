@@ -421,6 +421,11 @@ async function collectArtifactTestEvidence(repository: string, raw: GitHubRunApi
         report.failed !== validation.testSummary.failed || report.skipped !== validation.testSummary.skipped) {
       return { status: "rejected", errors: ["Raw test report counts do not match the provenance-bound evidence summary."], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha };
     }
+    // A conflicting ID causes the normalizer to drop one fact while coverage
+    // still sees both kinds. Reject before importing the untrusted artifact.
+    if (evidence.evidence.some((item) => item.id === tests.id)) {
+      return { ...unavailable, status: "rejected", errors: ["Artifact test evidence ID conflicts with collected evidence."] };
+    }
     evidence.evidence.push(tests);
     return { status: "verified", errors: [], collectorRunId: null, repository, workflowRunId: String(raw.id), commitSha: raw.head_sha, testSummary: { framework: report.framework, total: report.total, passed: report.passed, failed: report.failed, skipped: report.skipped } };
   } catch (error) {
@@ -510,10 +515,11 @@ export async function getLiveRun(runId: string): Promise<LiveRunRecord & { evide
   for (const item of normalized.evidence.evidence) {
     if (item.kind === "workflow-job") item.data.runAttempt = raw.run_attempt;
   }
+  // Collect trusted diff evidence before admitting the artifact ID.
+  await collectCommitEvidence(repository, raw, normalized.evidence);
   const artifactEvidence = await collectArtifactTestEvidence(repository, raw, normalized.evidence);
   normalized.artifactEvidence = artifactEvidence;
   if (artifactEvidence.status !== "verified") await collectTestEvidence(repository, raw, jobs, normalized.evidence, jobsComplete);
-  await collectCommitEvidence(repository, raw, normalized.evidence);
   const refreshedRun = evidenceBundleToAgentRun(normalized.evidence);
   refreshedRun.id = String(raw.id);
   refreshedRun.taskOutcome = normalizeOutcome(raw.conclusion);
