@@ -558,7 +558,7 @@ Goal: turn real agent execution evidence into canonical `AgentRun` objects.
 - [x] Coverage evidence.
 - [x] Failure classification.
 
-For Jest/Vitest and pytest JSON reports, omitted optional outcome counters are treated as zero, but a supplied invalid count (negative, fractional, null, boolean, or nonnumeric) is rejected. The original CI evidence writer refuses such a report instead of emitting a reconciled-looking artifact. This validates observed counts, not whether the upstream reporter ran every intended test.
+For Jest/Vitest and pytest JSON reports, omitted optional outcome counters are treated as zero, but a supplied invalid count (negative, fractional, null, boolean, or nonnumeric) is rejected. The original CI evidence writer refuses such a report instead of emitting a reconciled-looking artifact. This validates observed counts, not whether the upstream reporter ran every intended test. The artifact reader also checks the evidence object shape, provenance source, version and timestamps, unique IDs, and conflicts with independently collected workflow/job/diff evidence. Rejected artifacts do not supply an accepted test summary; absent optional skipped counts are allowed, but explicit null is not. These integrity checks do not authenticate the producer or prove the test results are truthful.
 
 ### Exit criteria
 
