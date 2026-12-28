@@ -117,6 +117,34 @@ describe("evidence artifact provenance validation", () => {
     expect(validateEvidenceArtifact(bundle, expected).valid).toBe(false);
   });
 
+  it.each([
+    {}, [],
+    { source: "toString", sourceId: "123", collectedAt: "2026-10-11T19:00:00Z", schemaVersion: "1.0" },
+    { source: "github", sourceId: "123", collectedAt: "2026-10-11T19:00:00Z", schemaVersion: "1.0" },
+    { source: "github-actions", sourceId: "", collectedAt: "2026-10-11T19:00:00Z", schemaVersion: "1.0" },
+    { source: "github-actions", sourceId: 123, collectedAt: "2026-10-11T19:00:00Z", schemaVersion: "1.0" },
+    { source: "github-actions", sourceId: "123", collectedAt: "bad date", schemaVersion: "1.0" },
+    { source: "github-actions", sourceId: "123", collectedAt: "2026-10-11T19:00:00Z", schemaVersion: "2.0" },
+  ])("rejects malformed workflow provenance %j", (provenance) => {
+    const bundle = artifact();
+    const input = { ...bundle, evidence: bundle.evidence.map((item, i) => i === 0 ? {...item, provenance} : item) };
+    expect(validateEvidenceArtifact(input, expected).valid).toBe(false);
+  });
+
+  it("rejects duplicate evidence identities across different kinds", () => {
+    const bundle = artifact();
+    bundle.evidence[1].id = bundle.evidence[0].id;
+    expect(validateEvidenceArtifact(bundle, expected).valid).toBe(false);
+  });
+
+  it("rejects a supplied null skipped counter but permits an omitted one", () => {
+    const bundle = artifact();
+    const data = bundle.evidence[1].data;
+    expect(validateEvidenceArtifact({...bundle, evidence: [bundle.evidence[0], {...bundle.evidence[1], data: {...data, skipped: null}}]}, expected).valid).toBe(false);
+    const {skipped: _skipped, ...rest} = data;
+    expect(validateEvidenceArtifact({...bundle, evidence: [bundle.evidence[0], {...bundle.evidence[1], data: rest}]}, expected).valid).toBe(true);
+  });
+
   it("rejects unsupported or malformed bundle schemas", () => {
     expect(validateEvidenceArtifact({ schemaVersion: "2.0", evidence: [] }, expected)).toMatchObject({
       valid: false,
