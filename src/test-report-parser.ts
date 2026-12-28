@@ -20,6 +20,14 @@ function asCount(value: unknown): number | null {
   return Number.isSafeInteger(count) && count >= 0 ? count : null;
 }
 
+/** Omitted counters may be zero; malformed supplied counters are not evidence. */
+function optionalCount(value: unknown, field: string): number {
+  if (value === undefined) return 0;
+  const count = asCount(value);
+  if (count === null) throw new Error(`Invalid test report count: ${field}.`);
+  return count;
+}
+
 function secondsToMs(value: unknown): number | null {
   if (typeof value !== "number" && typeof value !== "string") return null;
   const seconds = Number(value);
@@ -153,7 +161,7 @@ function parseJestJson(content: string, framework: "jest" | "vitest"): ParsedTes
   const total = asCount(root.numTotalTests);
   const passed = asCount(root.numPassedTests);
   const failed = asCount(root.numFailedTests);
-  const skipped = (asCount(root.numPendingTests) ?? 0) + (asCount(root.numTodoTests) ?? 0);
+  const skipped = optionalCount(root.numPendingTests, "numPendingTests") + optionalCount(root.numTodoTests, "numTodoTests");
   if (total === null || passed === null || failed === null) {
     throw new Error("Jest/Vitest JSON requires numTotalTests, numPassedTests, and numFailedTests.");
   }
@@ -173,8 +181,8 @@ function parsePytestJson(content: string): ParsedTestReport {
   const summary = record(root?.summary);
   if (!root || !summary) throw new Error("Pytest JSON requires a summary object (pytest-json-report format).");
   const total = asCount(summary.total);
-  const failed = (asCount(summary.failed) ?? 0) + (asCount(summary.error) ?? 0);
-  const skipped = (asCount(summary.skipped) ?? 0) + (asCount(summary.xfailed) ?? 0);
+  const failed = optionalCount(summary.failed, "failed") + optionalCount(summary.error, "error");
+  const skipped = optionalCount(summary.skipped, "skipped") + optionalCount(summary.xfailed, "xfailed");
   const passed = asCount(summary.passed);
   if (total === null || passed === null) throw new Error("Pytest summary requires valid total and passed counts.");
   const warnings: string[] = [];
