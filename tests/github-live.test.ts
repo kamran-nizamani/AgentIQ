@@ -85,11 +85,11 @@ describe("original CI artifact lookup", () => {
     expect(fetchMock.mock.calls.some(([url]) => url.includes("/workflows/") || url.endsWith("/zip"))).toBe(false);
   });
 
-  function zipMembers(entries: Record<string, string>): Uint8Array {
+  function zipMembers(entries: Record<string, string> | Array<[string, string]>): Uint8Array {
     const locals: Buffer[] = [];
     const directories: Buffer[] = [];
     let offset = 0;
-    for (const [name, value] of Object.entries(entries)) {
+    for (const [name, value] of (Array.isArray(entries) ? entries : Object.entries(entries))) {
       const filename = Buffer.from(name);
       const data = Buffer.from(value);
       const local = Buffer.alloc(30 + filename.length + data.length);
@@ -144,6 +144,27 @@ describe("original CI artifact lookup", () => {
     expect(result.testEvidenceAvailable).toBe(true);
     expect(result.tests).toEqual({ total: 3, passed: 2, failed: 1 });
     expect(fetchMock.mock.calls.map(([url]) => url)).toContain("https://api.github.com/repos/owner/repo/actions/artifacts/2/zip");
+  });
+
+  it("does not verify a ZIP with two conflicting raw test report members", async () => {
+    const run = { ...fixture, event: "push", head_branch: "main", run_attempt: 2 };
+    const common = { repository: "owner/repo", workflowRunId: run.id, runAttempt: 2, commitSha: run.head_sha };
+    const provenance = { source: "github-actions", sourceId: "123456:2", collectedAt: run.updated_at, schemaVersion: "1.0" };
+    const bundle = { schemaVersion: "1.0", evidence: [
+      { id: "run", kind: "workflow-run", timestamp: run.updated_at, provenance, data: common },
+      { id: "tests", kind: "test-suite", timestamp: run.updated_at, provenance: { ...provenance, source: "test-report" },
+        data: { ...common, framework: "vitest", total: 3, passed: 3, failed: 0, skipped: 0 } }
+    ] };
+    const archive = zipMembers([
+      ["agentiq-evidence.json", JSON.stringify(bundle)],
+      ["test-results.json", JSON.stringify({ numTotalTests: 3, numPassedTests: 3, numFailedTests: 0 })],
+      ["test-results.json", JSON.stringify({ numTotalTests: 3, numPassedTests: 1, numFailedTests: 2 })],
+    ]);
+    mockRun(run, [{ id: 2, name: "agentiq-evidence-attempt-2", expired: false }], archive);
+    const result = await getLiveRun("123456");
+    expect(result.artifactEvidence?.status).not.toBe("verified");
+    expect(result.artifactEvidence?.testSummary).toBeUndefined();
+    expect(result.testEvidenceAvailable).toBe(false);
   });
 
   it.each(["missing-provenance", "workflow-id-collision", "diff-id-collision"])(
