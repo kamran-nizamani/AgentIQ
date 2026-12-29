@@ -51,6 +51,29 @@ describe("readZipTextMember", () => {
     expect(() => readZipTextMember(Buffer.from("not a zip"), "agentiq-evidence.json")).toThrow(/Invalid ZIP archive/);
   });
 
+  it("rejects a local file name that disagrees with the central directory", () => {
+    const bytes = Buffer.from(zipSingle("report.json", "{}"));
+    bytes[30] = "x".charCodeAt(0);
+    expect(() => readZipTextMember(bytes, "report.json")).toThrow(/local.*name/i);
+  });
+
+  it("rejects a matching member before a truncated central directory suffix", () => {
+    const bytes = Buffer.from(zipSingle("report.json", "{}"));
+    const end = bytes.length - 22;
+    bytes.writeUInt16LE(2, end + 8);
+    bytes.writeUInt16LE(2, end + 10);
+    expect(() => readZipTextMember(bytes, "report.json")).toThrow(/central directory/i);
+  });
+
+  it("rejects invalid UTF-8 rather than silently replacing bytes", () => {
+    const bytes = Buffer.from(zipSingle("report.json", '{"label":"x"}'));
+    const offset = 30 + Buffer.byteLength("report.json");
+    bytes[offset + Buffer.byteLength('{"label":"')] = 0xff;
+    expect(() => readZipTextMember(bytes, "report.json")).toThrow(/UTF-8/i);
+    expect(readZipTextMember(zipSingle("report.json", '{"label":"سنڌي 🚀 �"}'), "report.json"))
+      .toBe('{"label":"سنڌي 🚀 �"}');
+  });
+
   it("rejects oversized evidence members", () => {
     expect(() => readZipTextMember(zipSingle("agentiq-evidence.json", "12345"), "agentiq-evidence.json", 4)).toThrow(/exceeds the allowed size/);
   });
