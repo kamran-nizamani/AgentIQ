@@ -1,3 +1,4 @@
+import { crc32 } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getLiveRun, listLiveRuns, normalizeWorkflowRun, type GitHubRunApi } from "../server/github-live.js";
 
@@ -94,6 +95,7 @@ describe("original CI artifact lookup", () => {
       const data = Buffer.from(value);
       const local = Buffer.alloc(30 + filename.length + data.length);
       local.writeUInt32LE(0x04034b50);
+      local.writeUInt32LE(crc32(data), 14);
       local.writeUInt32LE(data.length, 18);
       local.writeUInt32LE(data.length, 22);
       local.writeUInt16LE(filename.length, 26);
@@ -101,6 +103,7 @@ describe("original CI artifact lookup", () => {
       data.copy(local, 30 + filename.length);
       const directory = Buffer.alloc(46 + filename.length);
       directory.writeUInt32LE(0x02014b50);
+      directory.writeUInt32LE(crc32(data), 16);
       directory.writeUInt32LE(data.length, 20);
       directory.writeUInt32LE(data.length, 24);
       directory.writeUInt16LE(filename.length, 28);
@@ -144,6 +147,30 @@ describe("original CI artifact lookup", () => {
     expect(result.testEvidenceAvailable).toBe(true);
     expect(result.tests).toEqual({ total: 3, passed: 2, failed: 1 });
     expect(fetchMock.mock.calls.map(([url]) => url)).toContain("https://api.github.com/repos/owner/repo/actions/artifacts/2/zip");
+  });
+
+  it("does not verify a corrupted raw report member when archive digest metadata is absent", async () => {
+    const run = { ...fixture, event: "push", head_branch: "main", run_attempt: 2 };
+    const common = { repository: "owner/repo", workflowRunId: run.id, runAttempt: 2, commitSha: run.head_sha };
+    const provenance = { source: "github-actions", sourceId: "123456:2", collectedAt: run.updated_at, schemaVersion: "1.0" };
+    const bundle = { schemaVersion: "1.0", evidence: [
+      { id: "run", kind: "workflow-run", timestamp: run.updated_at, provenance, data: common },
+      { id: "tests", kind: "test-suite", timestamp: run.updated_at, provenance: { ...provenance, source: "test-report" },
+        data: { ...common, framework: "vitest", total: 3, passed: 3, failed: 0, skipped: 0 } }
+    ] };
+    const archive = Buffer.from(zipMembers({
+      "agentiq-evidence.json": JSON.stringify(bundle),
+      "test-results.json": JSON.stringify({ numTotalTests: 3, numPassedTests: 3, numFailedTests: 0, note: "original" }),
+    }));
+    const marker = Buffer.from('"note":"original"');
+    const offset = archive.indexOf(marker);
+    expect(offset).toBeGreaterThan(0);
+    archive[offset + Buffer.byteLength('"note":"')] = 0x78;
+    mockRun(run, [{ id: 2, name: "agentiq-evidence-attempt-2", expired: false }], archive);
+    const result = await getLiveRun("123456");
+    expect(result.artifactEvidence?.status).not.toBe("verified");
+    expect(result.artifactEvidence?.testSummary).toBeUndefined();
+    expect(result.testEvidenceAvailable).toBe(false);
   });
 
   it("does not verify a ZIP with two conflicting raw test report members", async () => {
