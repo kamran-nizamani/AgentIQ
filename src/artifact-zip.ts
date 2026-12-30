@@ -1,4 +1,4 @@
-import { inflateRawSync } from "node:zlib";
+import { crc32, inflateRawSync } from "node:zlib";
 
 /** Extract one named UTF-8 member from a ZIP archive without trusting archive paths. */
 export function readZipTextMember(archive: Uint8Array, memberName: string, maxUncompressedBytes = 2_000_000): string | null {
@@ -18,7 +18,9 @@ export function readZipTextMember(archive: Uint8Array, memberName: string, maxUn
   let result: string | null = null;
   for (let i = 0; i < entries; i++) {
     if (cursor + 46 > centralEnd || bytes.readUInt32LE(cursor) !== 0x02014b50) throw new Error("Invalid ZIP archive: malformed central directory entry.");
+    const flags = bytes.readUInt16LE(cursor + 8);
     const method = bytes.readUInt16LE(cursor + 10);
+    const checksum = bytes.readUInt32LE(cursor + 16);
     const compressedSize = bytes.readUInt32LE(cursor + 20);
     const uncompressedSize = bytes.readUInt32LE(cursor + 24);
     const nameLength = bytes.readUInt16LE(cursor + 28);
@@ -40,12 +42,24 @@ export function readZipTextMember(archive: Uint8Array, memberName: string, maxUn
     if (dataOffset + compressedSize > centralOffset) throw new Error("Invalid ZIP archive: member data is truncated.");
     if (!bytes.subarray(localOffset + 30, localOffset + 30 + localNameLength).equals(filename)) throw new Error("Invalid ZIP archive: local file name differs from the central directory.");
     if (bytes.readUInt16LE(localOffset + 8) !== method) throw new Error("Invalid ZIP archive: local compression method differs from the central directory.");
+    // Bit 3 permits zero CRC/size fields in the local header because the
+    // central directory supplies them after streaming with a data descriptor.
+    const hasDescriptor = (flags & 8) !== 0;
+    if (((bytes.readUInt16LE(localOffset + 6) & 8) !== 0) !== hasDescriptor) {
+      throw new Error("Invalid ZIP archive: local data descriptor flag differs from the central directory.");
+    }
+    if (!hasDescriptor && (bytes.readUInt32LE(localOffset + 14) !== checksum ||
+        bytes.readUInt32LE(localOffset + 18) !== compressedSize ||
+        bytes.readUInt32LE(localOffset + 22) !== uncompressedSize)) {
+      throw new Error("Invalid ZIP archive: local CRC or size differs from the central directory.");
+    }
     const compressed = bytes.subarray(dataOffset, dataOffset + compressedSize);
     let plain: Buffer;
     if (method === 0) plain = Buffer.from(compressed);
     else if (method === 8) plain = inflateRawSync(compressed, { maxOutputLength: maxUncompressedBytes });
     else throw new Error("Evidence artifact uses an unsupported ZIP compression method.");
     if (plain.length > maxUncompressedBytes || plain.length !== uncompressedSize) throw new Error("Evidence artifact member size is invalid.");
+    if (crc32(plain) !== checksum) throw new Error("Evidence artifact member CRC does not match its bytes.");
     try {
       result = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(plain);
     } catch {
