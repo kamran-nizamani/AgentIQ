@@ -18,6 +18,6 @@ const report = parseTestReport(xmlText, "junit-xml");
 // report.total / passed / failed / skipped / durationMs / warnings
 ```
 
-The input is limited to 5 MiB. Unsupported or malformed formats, negative/non-integer counts, and inconsistent totals fail closed with an error. If aggregate counts omit an outcome category, the parser reports a warning rather than inferring that the tests passed. JUnit XML parsing is deliberately dependency-free and extracts aggregate facts only; it is not a validating XML parser.
+The input is limited to 5 MiB. Unsupported or malformed formats, negative/non-integer counts, and inconsistent totals fail closed with an error. JSON reports also reject duplicate member names in the same object, including equivalent escaped names, before an ambiguous count can be published by the CI evidence writer. Equal names in separate objects are allowed. This check does not authenticate the report. If aggregate counts omit an outcome category, the parser reports a warning rather than inferring that the tests passed. JUnit XML parsing is deliberately dependency-free and extracts aggregate facts only; it is not a validating XML parser.
 
 This is the deterministic parsing layer. CI adapters still need to fetch/download report artifacts, select the correct format, and attach repository, commit, workflow-run, and provenance identifiers before the evidence can affect a production evaluation.
