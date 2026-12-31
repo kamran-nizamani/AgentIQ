@@ -142,9 +142,12 @@ async function githubGetText(path: string): Promise<string> {
   // The Actions API redirects to a ZIP archive. Decode its text members instead of
   // feeding compressed binary bytes to the test-summary parser.
   if (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b) {
-    return readZipTextMembers(bytes).map((member) => "\n--- " + member.name + " ---\n" + member.text).join("\n").slice(-2_000_000);
+    const log = readZipTextMembers(bytes).map((member) => "\n--- " + member.name + " ---\n" + member.text).join("\n");
+    if (Buffer.byteLength(log, "utf8") > 2_000_000) throw new GitHubLiveError("GitHub job log exceeds the text limit.", 502);
+    return log;
   }
-  return new TextDecoder().decode(bytes).slice(-2_000_000);
+  if (bytes.length > 2_000_000) throw new GitHubLiveError("GitHub job log exceeds the text limit.", 502);
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
 async function collectTestEvidence(repository: string, raw: GitHubRunApi, jobs: GitHubJobApi[], evidence: EvidenceBundle, jobsComplete: boolean): Promise<void> {
