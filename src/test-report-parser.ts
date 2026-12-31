@@ -145,8 +145,37 @@ function parseJUnit(rawXml: string): ParsedTestReport {
 }
 
 function parseJson(content: string): unknown {
-  try { return JSON.parse(content) as unknown; }
+  let parsed: unknown;
+  try { parsed = JSON.parse(content) as unknown; }
   catch { throw new Error("Test report is not valid JSON."); }
+
+  // JSON.parse silently keeps the last duplicate member. Scan the already
+  // validated JSON text before accepting counts; escaped names compare by
+  // their decoded value. Strings are skipped as units, so punctuation inside
+  // test names cannot create or close an object scope.
+  const objects: Set<string>[] = [];
+  for (let i = 0; i < content.length; i++) {
+    const char = content[i];
+    if (char === "{") {
+      objects.push(new Set());
+    } else if (char === "}") {
+      objects.pop();
+    } else if (char === '"') {
+      const start = i;
+      for (i++; i < content.length; i++) {
+        if (content[i] === "\\") i++;
+        else if (content[i] === '"') break;
+      }
+      let next = i + 1;
+      while (next < content.length && /[ \t\r\n]/.test(content[next]!)) next++;
+      if (content[next] !== ":") continue;
+      const key = JSON.parse(content.slice(start, i + 1)) as string;
+      const members = objects[objects.length - 1]!;
+      if (members.has(key)) throw new Error("Test report has a duplicate JSON member.");
+      members.add(key);
+    }
+  }
+  return parsed;
 }
 
 function record(value: unknown): Record<string, unknown> | null {
