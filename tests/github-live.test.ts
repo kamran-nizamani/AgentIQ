@@ -19,6 +19,43 @@ const fixture: GitHubRunApi = {
   html_url: "https://github.com/kamran-nizamani/AgentIQ/actions/runs/123456",
 };
 
+function zipMembers(entries: Record<string, string> | Array<[string, string]>): Uint8Array {
+  const locals: Buffer[] = [];
+  const directories: Buffer[] = [];
+  let offset = 0;
+  for (const [name, value] of (Array.isArray(entries) ? entries : Object.entries(entries))) {
+    const filename = Buffer.from(name);
+    const data = Buffer.from(value);
+    const local = Buffer.alloc(30 + filename.length + data.length);
+    local.writeUInt32LE(0x04034b50);
+    local.writeUInt32LE(crc32(data), 14);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(filename.length, 26);
+    filename.copy(local, 30);
+    data.copy(local, 30 + filename.length);
+    const directory = Buffer.alloc(46 + filename.length);
+    directory.writeUInt32LE(0x02014b50);
+    directory.writeUInt32LE(crc32(data), 16);
+    directory.writeUInt32LE(data.length, 20);
+    directory.writeUInt32LE(data.length, 24);
+    directory.writeUInt16LE(filename.length, 28);
+    directory.writeUInt32LE(offset, 42);
+    filename.copy(directory, 46);
+    locals.push(local);
+    directories.push(directory);
+    offset += local.length;
+  }
+  const central = Buffer.concat(directories);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(locals.length, 8);
+  end.writeUInt16LE(locals.length, 10);
+  end.writeUInt32LE(central.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, central, end]);
+}
+
 describe("live GitHub Actions normalization", () => {
   it("creates a deterministic evidence-based score for a successful workflow", () => {
     const result = normalizeWorkflowRun("kamran-nizamani/AgentIQ", fixture);
@@ -86,42 +123,6 @@ describe("original CI artifact lookup", () => {
     expect(fetchMock.mock.calls.some(([url]) => url.includes("/workflows/") || url.endsWith("/zip"))).toBe(false);
   });
 
-  function zipMembers(entries: Record<string, string> | Array<[string, string]>): Uint8Array {
-    const locals: Buffer[] = [];
-    const directories: Buffer[] = [];
-    let offset = 0;
-    for (const [name, value] of (Array.isArray(entries) ? entries : Object.entries(entries))) {
-      const filename = Buffer.from(name);
-      const data = Buffer.from(value);
-      const local = Buffer.alloc(30 + filename.length + data.length);
-      local.writeUInt32LE(0x04034b50);
-      local.writeUInt32LE(crc32(data), 14);
-      local.writeUInt32LE(data.length, 18);
-      local.writeUInt32LE(data.length, 22);
-      local.writeUInt16LE(filename.length, 26);
-      filename.copy(local, 30);
-      data.copy(local, 30 + filename.length);
-      const directory = Buffer.alloc(46 + filename.length);
-      directory.writeUInt32LE(0x02014b50);
-      directory.writeUInt32LE(crc32(data), 16);
-      directory.writeUInt32LE(data.length, 20);
-      directory.writeUInt32LE(data.length, 24);
-      directory.writeUInt16LE(filename.length, 28);
-      directory.writeUInt32LE(offset, 42);
-      filename.copy(directory, 46);
-      locals.push(local);
-      directories.push(directory);
-      offset += local.length;
-    }
-    const central = Buffer.concat(directories);
-    const end = Buffer.alloc(22);
-    end.writeUInt32LE(0x06054b50);
-    end.writeUInt16LE(locals.length, 8);
-    end.writeUInt16LE(locals.length, 10);
-    end.writeUInt32LE(central.length, 12);
-    end.writeUInt32LE(offset, 16);
-    return Buffer.concat([...locals, central, end]);
-  }
 
   it("accepts the original failed-test report from the exact current attempt", async () => {
     const run = { ...fixture, event: "push", head_branch: "main", run_attempt: 2, conclusion: "failure" };
@@ -447,14 +448,17 @@ describe("bounded fallback job-log coverage", () => {
   const sha = "a".repeat(40);
   const raw = { ...fixture, head_sha: sha, conclusion: "failure" };
   const job = (id: number, extra: object = {}) => ({ id, name: "test", status: "completed", conclusion: "success", ...extra });
-  function mockLogs(jobs: object[], logs: Record<number, string | undefined>, total_count: number | null = jobs.length) {
+  function mockLogs(jobs: object[], logs: Record<number, string | Uint8Array | undefined>, total_count: number | null = jobs.length) {
     vi.stubEnv("AGENTIQ_GITHUB_REPOSITORY", "owner/repo");
     vi.stubEnv("SUPABASE_URL", "");
     const fetchMock = vi.fn(async (url: string) => {
       if (url.endsWith("/actions/runs/123456")) return Response.json(raw);
       if (url.endsWith("/attempts/1/jobs?per_page=100")) return Response.json({ total_count, jobs });
       const match = url.match(/\/actions\/jobs\/(\d+)\/logs$/);
-      if (match) return logs[Number(match[1])] === undefined ? new Response(null, { status: 404 }) : new Response(logs[Number(match[1])]);
+      if (match) {
+        const log = logs[Number(match[1])];
+        return log === undefined ? new Response(null, { status: 404 }) : new Response(typeof log === "string" ? log : Buffer.from(log));
+      }
       if (url.endsWith("/commits/" + sha)) return Response.json({ sha, files: [{ filename: "src/file.ts", status: "modified", additions: 1, deletions: 0, changes: 1 }] });
       throw new Error("Unexpected request: " + url);
     });
@@ -487,6 +491,55 @@ describe("bounded fallback job-log coverage", () => {
     expect(detail.evaluation.riskSignals.some(signal => signal.category === "test-regression")).toBe(true);
     expect(fetchMock.mock.calls.filter(([url]) => url.endsWith("/logs")).length).toBeLessThanOrEqual(8);
     expect(fetchMock.mock.calls.filter(([url]) => url.endsWith("/jobs/1/logs"))).toHaveLength(1);
+  });
+  it("does not score a corrupt stored job log as verified test evidence", async () => {
+    const archive = Buffer.from(zipMembers({ "0_test.txt": "Tests: 1 failed, 2 passed, 3 total" }));
+    const offset = 30 + Buffer.byteLength("0_test.txt");
+    // Preserve byte length and change a coherent failing summary into a passing one.
+    Buffer.from("Tests: 0 failed, 3 passed, 3 total").copy(archive, offset);
+    mockLogs([job(1), job(2)], { 1: "Tests: 3 passed, 3 total", 2: archive });
+    const detail = await getLiveRun("123456");
+    expect(detail.tests).toEqual({ total: 3, passed: 3, failed: 0 });
+    expect(detail.testAssessment).toBe("partial");
+    expect(detail.testEvidenceAvailable).toBe(false);
+    expect(detail.scoreStatus).toBe("provisional");
+  });
+  it("does not score the first log when the rest of the ZIP exceeds the extraction budget", async () => {
+    const archive = zipMembers([
+      ["passing.txt", "Tests: 3 passed, 3 total"],
+      ["later.txt", "x".repeat(1_999_990)],
+    ]);
+    mockLogs([job(1)], { 1: archive });
+    const detail = await getLiveRun("123456");
+    expect(detail.tests.total).toBe(0);
+    expect(detail.testEvidenceAvailable).toBe(false);
+  });
+  it("rejects a duplicate log name and incomplete central directory rather than counting a prefix", async () => {
+    const duplicate = zipMembers([
+      ["test.txt", "Tests: 3 passed, 3 total"],
+      ["test.txt", "Tests: 1 failed, 2 passed, 3 total"],
+    ]);
+    const incomplete = Buffer.from(zipMembers({ "test.txt": "Tests: 3 passed, 3 total" }));
+    incomplete.writeUInt16LE(2, incomplete.length - 22 + 8);
+    incomplete.writeUInt16LE(2, incomplete.length - 22 + 10);
+    for (const archive of [duplicate, incomplete]) {
+      mockLogs([job(1)], { 1: archive });
+      const detail = await getLiveRun("123456");
+      expect(detail.tests.total).toBe(0);
+      expect(detail.testEvidenceAvailable).toBe(false);
+    }
+  });
+  it("does not treat a truncated plain-text job log as complete", async () => {
+    mockLogs([job(1)], { 1: "x".repeat(2_000_000) + "\nTests: 3 passed, 3 total" });
+    const detail = await getLiveRun("123456");
+    expect(detail.tests.total).toBe(0);
+    expect(detail.testEvidenceAvailable).toBe(false);
+  });
+  it("retains complete stored ZIP log evidence", async () => {
+    mockLogs([job(1)], { 1: zipMembers({ "0_test.txt": "Tests: 3 passed, 3 total" }) });
+    const detail = await getLiveRun("123456");
+    expect(detail.tests).toEqual({ total: 3, passed: 3, failed: 0 });
+    expect(detail.testEvidenceAvailable).toBe(true);
   });
   it("keeps a complete observed candidate set scoreable", async () => {
     mockLogs([job(1), job(2), job(3, { name: "deploy" })], { 1: "Tests: 3 passed, 3 total", 2: "Tests: 1 failed, 2 passed, 3 total" });
