@@ -131,6 +131,36 @@ describe("readZipTextMembers", () => {
     expect(readZipTextMembers(archive)).toEqual([{ name: "0_Test_job.txt", text: "Tests 12 passed (12)" }]);
   });
 
+  it("rejects corrupted stored log bytes", () => {
+    const bytes = Buffer.from(zipSingle("test.txt", "Tests: 1 failed, 2 passed, 3 total"));
+    Buffer.from("Tests: 0 failed, 3 passed, 3 total").copy(bytes, 30 + Buffer.byteLength("test.txt"));
+    expect(() => readZipTextMembers(bytes)).toThrow(/CRC/i);
+  });
+
+  it("rejects mismatched local header and central directory information", () => {
+    for (const offset of [8, 14, 18, 22, 30]) {
+      const bytes = Buffer.from(zipSingle("test.txt", "log"));
+      bytes[offset] ^= 1;
+      expect(() => readZipTextMembers(bytes)).toThrow();
+    }
+  });
+
+  it("rejects malformed UTF-8 even if its checksum matches", () => {
+    const bytes = Buffer.from(zipSingle("test.txt", "x"));
+    const offset = 30 + Buffer.byteLength("test.txt");
+    bytes[offset] = 0xff;
+    const central = bytes.readUInt32LE(bytes.length - 6);
+    const checksum = crc32(bytes.subarray(offset, central));
+    bytes.writeUInt32LE(checksum, 14);
+    bytes.writeUInt32LE(checksum, central + 16);
+    expect(() => readZipTextMembers(bytes)).toThrow(/UTF-8/i);
+  });
+
+  it("preserves deflated descriptor log text", () => {
+    expect(readZipTextMembers(zipSingle("test.txt", "سنڌي 🚀 �", 8, true)))
+      .toEqual([{ name: "test.txt", text: "سنڌي 🚀 �" }]);
+  });
+
   it("enforces the archive size limit before parsing", () => {
     expect(() => readZipTextMembers(zipSingle("0_Test_job.txt", "log"), 4)).toThrow(/archive exceeds the allowed size/);
   });
