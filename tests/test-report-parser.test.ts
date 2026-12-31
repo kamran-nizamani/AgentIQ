@@ -136,6 +136,51 @@ describe("parseTestReport", () => {
     }
   });
 
+  it.each([
+    ['{"numTotalTests":1,"numPassedTests":0,"numFailedTests":1,"numPassedTests":1,"numFailedTests":0}', "vitest-json"],
+    ['{"numTotalTests":1,"numPassedTests":1,"numFailedTests":1,"numFailed\\u0054ests":0}', "jest-json"],
+    ['{"summary":{"total":1,"passed":0,"failed":1,"passed":1,"failed":0}}', "pytest-json"],
+    ['{"summary":{"total":1,"passed":0,"failed":1},"summary":{"total":1,"passed":1}}', "pytest-json"],
+  ] as const)("rejects duplicate JSON members: %s", (content, format) => {
+    expect(() => parseTestReport(content, format)).toThrow(/duplicate JSON member/i);
+  });
+
+  it("accepts repeated keys in separate objects and punctuation in strings", () => {
+    const report = JSON.stringify({
+      numTotalTests: 1, numPassedTests: 1, numFailedTests: 0,
+      suites: [{ name: 'string with "{duplicate}": value' }, { name: "Unicode سندھ" }],
+    });
+    expect(parseTestReport(report, "vitest-json")).toMatchObject({ passed: 1, failed: 0 });
+  });
+
+  it("does not publish CI evidence from a duplicate count report", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentiq-duplicate-"));
+    const script = fileURLToPath(new URL("../scripts/write-ci-evidence.ts", import.meta.url));
+    const artifact = join(dir, "agentiq-evidence.json");
+    const env = {
+      PATH: process.env.PATH, GITHUB_REPOSITORY: "fixture/example",
+      GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
+      GITHUB_SHA: "fixture-sha", GITHUB_WORKFLOW: "CI",
+    };
+    const run = (content: string) => {
+      writeFileSync(join(dir, "test-results.json"), content);
+      return spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), script],
+        { cwd: dir, env, encoding: "utf8", timeout: 10_000 });
+    };
+    try {
+      const ambiguous = run('{"numTotalTests":1,"numPassedTests":0,"numFailedTests":1,"numPassedTests":1,"numFailedTests":0}');
+      expect(ambiguous.error).toBeUndefined();
+      expect(ambiguous.status).not.toBe(0);
+      expect(existsSync(artifact)).toBe(false);
+      const valid = run('{"numTotalTests":1,"numPassedTests":0,"numFailedTests":1}');
+      expect(valid.status, valid.stderr).toBe(0);
+      expect(JSON.parse(readFileSync(artifact, "utf8")).evidence[1].data)
+        .toMatchObject({ total: 1, passed: 0, failed: 1, skipped: 0 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("enforces a 5 MiB input limit", () => {
     expect(() => parseTestReport("x".repeat(5 * 1024 * 1024 + 1), "junit-xml"))
       .toThrow("5 MiB size limit");
