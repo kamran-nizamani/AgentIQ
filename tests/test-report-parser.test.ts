@@ -25,6 +25,36 @@ describe("parseTestReport", () => {
       .toMatchObject({ total: 8, passed: 4, failed: 3, skipped: 1, durationMs: 2500 });
   });
 
+  it.each([
+    '<testsuite tests="1" failures="invalid"/>',
+    '<testsuite tests="1" errors="-1"/>',
+    '<testsuite tests="1" skipped="0.5"/>',
+    '<testsuite tests="1" passed=""/>',
+    '<testsuite tests="1" failures="1" failures="0"/>',
+    '<testsuite passed="0"/>',
+    '<testsuites><testsuite tests="1" failures="2"/><testsuite tests="3"/></testsuites>',
+    '<testsuites><testsuite tests="1" passed="2"/><testsuite tests="2"/></testsuites>',
+    '<testsuite tests="1" failures="0x0"/>',
+    '<testsuite tests="1" failures=1/>',
+  ])("rejects invalid or contradictory individual JUnit suite counters: %s", (xml) => {
+    expect(() => parseTestReport(xml)).toThrow(/JUnit|inconsistent|duplicate|invalid or negative/i);
+  });
+
+  it("infers missing passed counts per suite, not across the entire document", () => {
+    expect(parseTestReport('<testsuites><testsuite tests="3" passed="1" failures="1" skipped="1"/><testsuite tests="4" errors="1"/></testsuites>'))
+      .toMatchObject({ total: 7, passed: 4, failed: 2, skipped: 1, warnings: [] });
+  });
+
+  it("does not mistake a greater-than sign in a quoted suite name for the tag end", () => {
+    expect(parseTestReport('<testsuite name="a > b" tests="2" failures="1" />'))
+      .toMatchObject({ total: 2, passed: 1, failed: 1, skipped: 0, warnings: [] });
+  });
+
+  it("keeps explicitly unclassified suite outcomes visible", () => {
+    expect(parseTestReport('<testsuites><testsuite tests="3" passed="1"/><testsuite tests="1"/></testsuites>'))
+      .toMatchObject({ total: 4, passed: 2, failed: 0, skipped: 0, warnings: ["Some tests have an unclassified status."] });
+  });
+
   it("parses Jest JSON counts and duration", () => {
     expect(parseTestReport(JSON.stringify({
       numTotalTests: 12, numPassedTests: 10, numFailedTests: 1, numPendingTests: 1,
