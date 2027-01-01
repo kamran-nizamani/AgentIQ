@@ -55,6 +55,36 @@ function attributes(tag: string): Record<string, string> {
   return result;
 }
 
+/** Suite-only counters must come from unambiguous, quoted attributes. */
+function suiteAttributes(tag: string): Record<string, string> {
+  const result: Record<string, string> = Object.create(null);
+  const body = tag.replace(/^<testsuite|\/?\s*>$/gi, "");
+  const pattern = /\s+([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
+  let cursor = 0;
+  while (cursor < body.length) {
+    pattern.lastIndex = cursor;
+    const match = pattern.exec(body);
+    if (!match) {
+      if (body.slice(cursor).trim() === "") break;
+      throw new Error("Malformed JUnit suite attribute.");
+    }
+    const key = match[1]!;
+    if (Object.hasOwn(result, key)) throw new Error("Duplicate JUnit suite attribute.");
+    result[key] = match[2] ?? match[3] ?? "";
+    cursor = pattern.lastIndex;
+  }
+  return result;
+}
+
+function suiteCount(attrs: Record<string, string>, key: string, required = false): number {
+  const value = attrs[key];
+  if (value === undefined && !required) return 0;
+  if (value === undefined || !/^\d+$/.test(value.trim()) || asCount(value) === null) {
+    throw new Error(`Invalid JUnit suite count: ${key}.`);
+  }
+  return Number(value);
+}
+
 /** Remove CDATA sections and comments so log text inside them is never mistaken for markup. Linear time. */
 function stripNonMarkup(xml: string): string {
   const out: string[] = [];
@@ -124,22 +154,31 @@ function parseJUnit(rawXml: string): ParsedTestReport {
     };
   }
 
-  // Some CI reports emit only suite-level counters. Sum suite records when present.
-  const suites = [...xml.matchAll(/<testsuite\b[^>]*\/?\s*>/gi)].map((item) => attributes(item[0]));
+  // Some CI reports emit only suite-level counters. Validate each summary
+  // before aggregation so another suite cannot mask contradictory counts.
+  const suites = [...xml.matchAll(/<testsuite(?=[\s/>])(?:[^<>"']|"[^"<]*"|'[^'<]*')*>/gi)]
+    .map((item) => suiteAttributes(item[0]));
   if (!suites.length) throw new Error("JUnit XML contains no test cases or suite summaries.");
-  const sum = (key: string): number => suites.reduce((value, suite) => value + (asCount(suite[key]) ?? 0), 0);
-  const total = sum("tests");
-  const suitePassed = sum("passed");
-  const suiteFailures = sum("failures") + sum("errors");
-  const suiteSkipped = sum("skipped");
-  const inferredPassed = suites.some((suite) => asCount(suite.passed) !== null)
-    ? suitePassed
-    : Math.max(0, total - suiteFailures - suiteSkipped);
+  let total = 0;
+  let suitePassed = 0;
+  let suiteFailures = 0;
+  let suiteSkipped = 0;
+  for (const suite of suites) {
+    const count = suiteCount(suite, "tests", true);
+    const failures = suiteCount(suite, "failures") + suiteCount(suite, "errors");
+    const skip = suiteCount(suite, "skipped");
+    const pass = suite.passed === undefined ? count - failures - skip : suiteCount(suite, "passed");
+    normalizeCounts(count, pass, failures, skip, []);
+    total += count;
+    suitePassed += pass;
+    suiteFailures += failures;
+    suiteSkipped += skip;
+  }
   const suiteDuration = suites.reduce((value, suite) => value + (secondsToMs(suite.time) ?? 0), 0);
   const hasSuiteDuration = suites.some((suite) => secondsToMs(suite.time) !== null);
   return {
     format: "junit-xml", framework: "junit",
-    ...normalizeCounts(total, inferredPassed, suiteFailures, suiteSkipped, warnings),
+    ...normalizeCounts(total, suitePassed, suiteFailures, suiteSkipped, warnings),
     durationMs: hasSuiteDuration ? suiteDuration : null, warnings,
   };
 }
