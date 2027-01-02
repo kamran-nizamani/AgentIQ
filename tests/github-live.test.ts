@@ -492,6 +492,15 @@ describe("bounded fallback job-log coverage", () => {
     expect(fetchMock.mock.calls.filter(([url]) => url.endsWith("/logs")).length).toBeLessThanOrEqual(8);
     expect(fetchMock.mock.calls.filter(([url]) => url.endsWith("/jobs/1/logs"))).toHaveLength(1);
   });
+  it("excludes jobs whose explicit totals leave unclassified test outcomes", async () => {
+    mockLogs([job(1), job(2)], { 1: "Tests: 3 passed, 3 total", 2: "Tests: 2 passed, 4 total" });
+    const detail = await getLiveRun("123456");
+    expect(detail.tests).toEqual({ total: 3, passed: 3, failed: 0 });
+    expect(detail.testAssessment).toBe("partial");
+    expect(detail.testEvidenceAvailable).toBe(false);
+    expect(detail.scoreStatus).toBe("provisional");
+  });
+
   it("does not score a corrupt stored job log as verified test evidence", async () => {
     const archive = Buffer.from(zipMembers({ "0_test.txt": "Tests: 1 failed, 2 passed, 3 total" }));
     const offset = 30 + Buffer.byteLength("0_test.txt");
