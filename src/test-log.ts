@@ -7,50 +7,70 @@ export interface ParsedTestSummary {
   durationMs?: number;
 }
 
-function countMatches(line: string, expression: RegExp): number {
-  const match = expression.exec(line);
-  return match ? Number(match[1]) : 0;
+type Outcome = "passed" | "failed" | "skipped" | "diagnostic";
+type Counts = Pick<ParsedTestSummary, "passed" | "failed" | "skipped">;
+
+function parseCounts(parts: string[], categories: Record<string, Outcome>): Counts | null {
+  const result: Counts = { passed: 0, failed: 0, skipped: 0 };
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const match = /^(\d+)\s+([a-z]+)$/i.exec(part.trim());
+    if (!match) return null;
+    const category = match[2].toLowerCase().replace(/^(errors|warnings)$/, value => value.slice(0, -1));
+    if (!Object.hasOwn(categories, category) || seen.has(category)) return null;
+    const count = Number(match[1]);
+    if (!Number.isSafeInteger(count)) return null;
+    seen.add(category);
+    const outcome = categories[category];
+    if (outcome !== "diagnostic") result[outcome] += count;
+  }
+  return Object.values(result).every(Number.isSafeInteger) ? result : null;
 }
+
+function completeCounts(counts: Counts | null, declared?: number): (Counts & { total: number }) | null {
+  if (!counts) return null;
+  const total = counts.passed + counts.failed + counts.skipped;
+  if (!Number.isSafeInteger(total) || total <= 0 || (declared !== undefined && declared !== total)) return null;
+  return { ...counts, total };
+}
+
+const runnerCategories: Record<string, Outcome> = {
+  passed: "passed", failed: "failed", skipped: "skipped", todo: "skipped",
+};
 
 function parseVitest(log: string): ParsedTestSummary | null {
   const lines = log.split(/\r?\n/).filter((line) => /^\s*Tests\s+/i.test(line) && /\b(?:passed|failed|skipped|todo)\b/i.test(line));
   const line = lines[lines.length - 1];
-  if (!line) return null;
-  const passed = countMatches(line, /(\d+)\s+passed\b/i);
-  const failed = countMatches(line, /(\d+)\s+failed\b/i);
-  const skipped = countMatches(line, /(\d+)\s+(?:skipped|todo)\b/i);
-  const totalFromParens = countMatches(line, /\((\d+)\)/);
-  const total = totalFromParens || passed + failed + skipped;
-  if (!total || passed + failed + skipped > total) return null;
-  return { framework: "vitest", total, passed, failed, skipped };
+  const match = line && /^\s*Tests\s+(.+?)(?:\s+\((\d+)\))?\s*$/i.exec(line);
+  if (!match) return null;
+  const count = completeCounts(parseCounts(match[1].split("|"), runnerCategories),
+    match[2] === undefined ? undefined : Number(match[2]));
+  return count ? { framework: "vitest", ...count } : null;
 }
 
 function parseJest(log: string): ParsedTestSummary | null {
   const lines = log.split(/\r?\n/).filter((line) => /^\s*Tests:\s*/i.test(line) && /\btotal\b/i.test(line));
   const line = lines[lines.length - 1];
-  if (!line) return null;
-  const passed = countMatches(line, /(\d+)\s+passed\b/i);
-  const failed = countMatches(line, /(\d+)\s+failed\b/i);
-  const skipped = countMatches(line, /(\d+)\s+(?:skipped|pending|todo)\b/i);
-  const total = countMatches(line, /(\d+)\s+total\b/i);
-  if (!total || passed + failed + skipped > total) return null;
-  return { framework: "jest", total, passed, failed, skipped };
+  const match = line && /^\s*Tests:\s*(.+),\s*(\d+)\s+total\s*$/i.exec(line);
+  if (!match) return null;
+  const count = completeCounts(parseCounts(match[1].split(","), { ...runnerCategories, pending: "skipped" }), Number(match[2]));
+  return count ? { framework: "jest", ...count } : null;
 }
 
 function parsePytest(log: string): ParsedTestSummary | null {
   const lines = log.split(/\r?\n/).filter((line) =>
-    /\b(?:passed|failed|skipped|error[s]?)\b/i.test(line) && /\bin\s+[\d.]+s\b/i.test(line) &&
-    (/={2,}/.test(line) || /\b(?:passed|failed|skipped|error[s]?)\b.*\bin\s+[\d.]+s\b/i.test(line))
+    /\b(?:passed|failed|skipped|error[s]?|xfailed|xpassed)\b/i.test(line) && /\bin\s+[\d.]+s\b/i.test(line)
   );
   const line = lines[lines.length - 1];
-  if (!line) return null;
-  const passed = countMatches(line, /(\d+)\s+passed\b/i);
-  const failed = countMatches(line, /(\d+)\s+failed\b/i) + countMatches(line, /(\d+)\s+errors?\b/i);
-  const skipped = countMatches(line, /(\d+)\s+skipped\b/i);
-  const total = passed + failed + skipped;
-  const seconds = countMatches(line, /in\s+([\d.]+)s\b/i);
-  if (!total) return null;
-  return { framework: "pytest", total, passed, failed, skipped, durationMs: seconds ? Math.round(seconds * 1000) : undefined };
+  const match = line && /^\s*(?:=+\s*)?(.+?)\s+in\s+(\d+(?:\.\d+)?)s\s*(?:=+\s*)?$/i.exec(line);
+  if (!match) return null;
+  const count = completeCounts(parseCounts(match[1].split(","), {
+    passed: "passed", failed: "failed", error: "failed", skipped: "skipped",
+    xfailed: "skipped", warning: "diagnostic",
+  }));
+  const durationMs = Math.round(Number(match[2]) * 1000);
+  if (!count || !Number.isSafeInteger(durationMs)) return null;
+  return { framework: "pytest", ...count, durationMs };
 }
 
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
