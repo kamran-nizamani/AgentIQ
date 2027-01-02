@@ -20,4 +20,12 @@ same snapshot. Fallback log summaries are not equivalent to a verified artifact.
 Rejected artifacts expose validation errors, not accepted test counts; the run
 view also hides rejected or unavailable artifact counts from historical records.
 Any accepted fallback test evidence remains separate.
+
+The named evidence and raw report ZIP members must each be unambiguous.
+The reader checks the entire declared central directory before accepting a
+match, rejects duplicate requested names, inconsistent local names or
+compression methods, member data extending into the directory, and invalid
+UTF-8. It supports bounded stored/deflated members and does not extract files
+to disk. Such archive errors leave original-artifact evidence unavailable;
+this check is not a full ZIP validator or proof of report authenticity.
 An artifact is evidence of a particular CI attempt, not proof of agent identity.

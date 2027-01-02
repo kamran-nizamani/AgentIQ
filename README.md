@@ -558,6 +558,8 @@ Goal: turn real agent execution evidence into canonical `AgentRun` objects.
 - [x] Coverage evidence.
 - [x] Failure classification.
 
+For Jest/Vitest and pytest JSON reports, omitted optional outcome counters are treated as zero, but a supplied invalid count (negative, fractional, null, boolean, or nonnumeric) is rejected. The original CI evidence writer refuses such a report instead of emitting a reconciled-looking artifact. This validates observed counts, not whether the upstream reporter ran every intended test. The artifact reader also checks the evidence object shape, provenance source, version and timestamps, unique IDs, and conflicts with independently collected workflow/job/diff evidence. Rejected artifacts do not supply an accepted test summary; absent optional skipped counts are allowed, but explicit null is not. These integrity checks do not authenticate the producer or prove the test results are truthful. The named original-artifact ZIP reader checks each requested member’s CRC-32 against its decompressed bytes, even without GitHub archive digest metadata, and rejects contradictory local CRC/size metadata when no data descriptor is used. Fallback job-log ZIPs also check selected text member CRCs, matching local metadata, UTF-8 and declared directory bounds, rejecting duplicate log names. Over-limit job logs (including aggregate ZIP extraction or plaintext) are unavailable rather than silently truncated; malformed or inaccessible candidate logs leave other observed tests partial. These checks detect accidental corruption, not maliciously regenerated checksums or full ZIP validity.
+
 ### Exit criteria
 
 A GitHub Actions run should be convertible into a valid canonical `AgentRun` without changing the evaluator.
@@ -1553,7 +1555,7 @@ to:
 
 ## Local development
 
-Requirements: Node.js 22+ and npm.
+Requirements: Node.js 22.2+ and npm (use the latest supported Node 22 release).
 
 The full local application uses the Node API and SQLite store:
 

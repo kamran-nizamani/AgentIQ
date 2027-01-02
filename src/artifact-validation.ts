@@ -1,5 +1,5 @@
-import type { EvidenceBundle } from "./evidence.js";
-import { validateEvidenceBundle } from "./evidence-schema.js";
+import type { Evidence, EvidenceBundle, EvidenceSource } from "./evidence.js";
+import { EVIDENCE_SCHEMA_VERSION, validateEvidenceBundle } from "./evidence-schema.js";
 
 export interface ExpectedArtifactProvenance {
   repository: string;
@@ -34,6 +34,18 @@ export function validateEvidenceArtifact(value: unknown, expected: ExpectedArtif
   }
 
   const bundle = value as EvidenceBundle;
+  const ids = new Set<string>();
+  for (const item of bundle.evidence) {
+    if (!item.id.trim() || ids.has(item.id)) errors.push("Evidence IDs must be nonblank and unique.");
+    ids.add(item.id);
+  }
+  const verifyProvenance = (item: Evidence, source: EvidenceSource) => {
+    const p = item.provenance;
+    if (p.source !== source || !p.sourceId.trim() || p.schemaVersion !== EVIDENCE_SCHEMA_VERSION ||
+        !Number.isFinite(Date.parse(p.collectedAt)) || !Number.isFinite(Date.parse(item.timestamp))) {
+      errors.push("Invalid " + item.kind + " evidence provenance.");
+    }
+  };
   const workflows = bundle.evidence.filter((item) => item.kind === "workflow-run");
   const suites = bundle.evidence.filter((item) => item.kind === "test-suite");
   const workflow = workflows[0];
@@ -46,6 +58,8 @@ export function validateEvidenceArtifact(value: unknown, expected: ExpectedArtif
   const workflowData = record(workflow?.data);
   const testData = record(tests?.data);
   const expectedRunId = String(expected.workflowRunId);
+  if (workflow) verifyProvenance(workflow, "github-actions");
+  if (tests) verifyProvenance(tests, "test-report");
   if (workflow && !workflowData) errors.push("Workflow evidence data must be an object.");
   if (tests && !testData) errors.push("Test evidence data must be an object.");
 
@@ -64,7 +78,7 @@ export function validateEvidenceArtifact(value: unknown, expected: ExpectedArtif
     const total = testData.total;
     const passed = testData.passed;
     const failed = testData.failed;
-    const skipped = testData.skipped ?? 0;
+    const skipped = testData.skipped === undefined ? 0 : testData.skipped;
     if (typeof testData.framework !== "string" || !testData.framework.trim()) errors.push("Test framework is missing.");
     if (![total, passed, failed, skipped].every((n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0)) {
       errors.push("Test counts must be non-negative integers.");
@@ -80,7 +94,7 @@ export function validateEvidenceArtifact(value: unknown, expected: ExpectedArtif
     repository: expected.repository,
     workflowRunId: expectedRunId,
     commitSha: expected.commitSha,
-    ...(testData && typeof testData.framework === "string" &&
+    ...(errors.length === 0 && testData && typeof testData.framework === "string" &&
       typeof testData.total === "number" && typeof testData.passed === "number" &&
       typeof testData.failed === "number" ? {
         testSummary: {

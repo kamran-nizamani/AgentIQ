@@ -20,6 +20,14 @@ function asCount(value: unknown): number | null {
   return Number.isSafeInteger(count) && count >= 0 ? count : null;
 }
 
+/** Omitted counters may be zero; malformed supplied counters are not evidence. */
+function optionalCount(value: unknown, field: string): number {
+  if (value === undefined) return 0;
+  const count = asCount(value);
+  if (count === null) throw new Error(`Invalid test report count: ${field}.`);
+  return count;
+}
+
 function secondsToMs(value: unknown): number | null {
   if (typeof value !== "number" && typeof value !== "string") return null;
   const seconds = Number(value);
@@ -45,6 +53,36 @@ function attributes(tag: string): Record<string, string> {
   const pattern = /([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
   for (const match of body.matchAll(pattern)) result[match[1]] = match[2] ?? match[3] ?? "";
   return result;
+}
+
+/** Suite-only counters must come from unambiguous, quoted attributes. */
+function suiteAttributes(tag: string): Record<string, string> {
+  const result: Record<string, string> = Object.create(null);
+  const body = tag.replace(/^<testsuite|\/?\s*>$/gi, "");
+  const pattern = /\s+([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
+  let cursor = 0;
+  while (cursor < body.length) {
+    pattern.lastIndex = cursor;
+    const match = pattern.exec(body);
+    if (!match) {
+      if (body.slice(cursor).trim() === "") break;
+      throw new Error("Malformed JUnit suite attribute.");
+    }
+    const key = match[1]!;
+    if (Object.hasOwn(result, key)) throw new Error("Duplicate JUnit suite attribute.");
+    result[key] = match[2] ?? match[3] ?? "";
+    cursor = pattern.lastIndex;
+  }
+  return result;
+}
+
+function suiteCount(attrs: Record<string, string>, key: string, required = false): number {
+  const value = attrs[key];
+  if (value === undefined && !required) return 0;
+  if (value === undefined || !/^\d+$/.test(value.trim()) || asCount(value) === null) {
+    throw new Error(`Invalid JUnit suite count: ${key}.`);
+  }
+  return Number(value);
 }
 
 /** Remove CDATA sections and comments so log text inside them is never mistaken for markup. Linear time. */
@@ -116,29 +154,67 @@ function parseJUnit(rawXml: string): ParsedTestReport {
     };
   }
 
-  // Some CI reports emit only suite-level counters. Sum suite records when present.
-  const suites = [...xml.matchAll(/<testsuite\b[^>]*\/?\s*>/gi)].map((item) => attributes(item[0]));
+  // Some CI reports emit only suite-level counters. Validate each summary
+  // before aggregation so another suite cannot mask contradictory counts.
+  const suites = [...xml.matchAll(/<testsuite(?=[\s/>])(?:[^<>"']|"[^"<]*"|'[^'<]*')*>/gi)]
+    .map((item) => suiteAttributes(item[0]));
   if (!suites.length) throw new Error("JUnit XML contains no test cases or suite summaries.");
-  const sum = (key: string): number => suites.reduce((value, suite) => value + (asCount(suite[key]) ?? 0), 0);
-  const total = sum("tests");
-  const suitePassed = sum("passed");
-  const suiteFailures = sum("failures") + sum("errors");
-  const suiteSkipped = sum("skipped");
-  const inferredPassed = suites.some((suite) => asCount(suite.passed) !== null)
-    ? suitePassed
-    : Math.max(0, total - suiteFailures - suiteSkipped);
+  let total = 0;
+  let suitePassed = 0;
+  let suiteFailures = 0;
+  let suiteSkipped = 0;
+  for (const suite of suites) {
+    const count = suiteCount(suite, "tests", true);
+    const failures = suiteCount(suite, "failures") + suiteCount(suite, "errors");
+    const skip = suiteCount(suite, "skipped");
+    const pass = suite.passed === undefined ? count - failures - skip : suiteCount(suite, "passed");
+    normalizeCounts(count, pass, failures, skip, []);
+    total += count;
+    suitePassed += pass;
+    suiteFailures += failures;
+    suiteSkipped += skip;
+  }
   const suiteDuration = suites.reduce((value, suite) => value + (secondsToMs(suite.time) ?? 0), 0);
   const hasSuiteDuration = suites.some((suite) => secondsToMs(suite.time) !== null);
   return {
     format: "junit-xml", framework: "junit",
-    ...normalizeCounts(total, inferredPassed, suiteFailures, suiteSkipped, warnings),
+    ...normalizeCounts(total, suitePassed, suiteFailures, suiteSkipped, warnings),
     durationMs: hasSuiteDuration ? suiteDuration : null, warnings,
   };
 }
 
 function parseJson(content: string): unknown {
-  try { return JSON.parse(content) as unknown; }
+  let parsed: unknown;
+  try { parsed = JSON.parse(content) as unknown; }
   catch { throw new Error("Test report is not valid JSON."); }
+
+  // JSON.parse silently keeps the last duplicate member. Scan the already
+  // validated JSON text before accepting counts; escaped names compare by
+  // their decoded value. Strings are skipped as units, so punctuation inside
+  // test names cannot create or close an object scope.
+  const objects: Set<string>[] = [];
+  for (let i = 0; i < content.length; i++) {
+    const char = content[i];
+    if (char === "{") {
+      objects.push(new Set());
+    } else if (char === "}") {
+      objects.pop();
+    } else if (char === '"') {
+      const start = i;
+      for (i++; i < content.length; i++) {
+        if (content[i] === "\\") i++;
+        else if (content[i] === '"') break;
+      }
+      let next = i + 1;
+      while (next < content.length && /[ \t\r\n]/.test(content[next]!)) next++;
+      if (content[next] !== ":") continue;
+      const key = JSON.parse(content.slice(start, i + 1)) as string;
+      const members = objects[objects.length - 1]!;
+      if (members.has(key)) throw new Error("Test report has a duplicate JSON member.");
+      members.add(key);
+    }
+  }
+  return parsed;
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -153,7 +229,7 @@ function parseJestJson(content: string, framework: "jest" | "vitest"): ParsedTes
   const total = asCount(root.numTotalTests);
   const passed = asCount(root.numPassedTests);
   const failed = asCount(root.numFailedTests);
-  const skipped = (asCount(root.numPendingTests) ?? 0) + (asCount(root.numTodoTests) ?? 0);
+  const skipped = optionalCount(root.numPendingTests, "numPendingTests") + optionalCount(root.numTodoTests, "numTodoTests");
   if (total === null || passed === null || failed === null) {
     throw new Error("Jest/Vitest JSON requires numTotalTests, numPassedTests, and numFailedTests.");
   }
@@ -173,8 +249,8 @@ function parsePytestJson(content: string): ParsedTestReport {
   const summary = record(root?.summary);
   if (!root || !summary) throw new Error("Pytest JSON requires a summary object (pytest-json-report format).");
   const total = asCount(summary.total);
-  const failed = (asCount(summary.failed) ?? 0) + (asCount(summary.error) ?? 0);
-  const skipped = (asCount(summary.skipped) ?? 0) + (asCount(summary.xfailed) ?? 0);
+  const failed = optionalCount(summary.failed, "failed") + optionalCount(summary.error, "error");
+  const skipped = optionalCount(summary.skipped, "skipped") + optionalCount(summary.xfailed, "xfailed");
   const passed = asCount(summary.passed);
   if (total === null || passed === null) throw new Error("Pytest summary requires valid total and passed counts.");
   const warnings: string[] = [];

@@ -20,6 +20,33 @@ describe("test log summary parsing", () => {
     });
   });
 
+  it.each([
+    ["Tests  2 passed | 1 skipped | 1 todo (4)", "vitest"],
+    ["Tests: 2 passed, 1 skipped, 1 todo, 4 total", "jest"],
+    ["Tests: 2 passed, 1 pending, 1 todo, 4 total", "jest"],
+    ["===== 2 passed, 1 skipped, 1 xfailed, 2 warnings in 1.24s =====", "pytest"],
+  ])("accounts for every explicitly skipped outcome: %s", (log, framework) => {
+    expect(parseTestLogSummary(log)).toMatchObject({ framework, total: 4, passed: 2, failed: 0, skipped: 2 });
+  });
+
+  it.each([
+    "Tests  2 passed (4)",
+    "Tests: 2 passed, 4 total",
+    "Tests  2 passed | 2 passed (4)",
+    "Tests: 2 passed, 2 passed, 4 total",
+    "Tests: 2 passed, 1 unknown, 3 total",
+    "Tests  2.5 passed (5)",
+    "Tests: -2 passed, 2 total",
+    "Tests  9007199254740992 passed (9007199254740992)",
+    "Tests: 0 passed, 0 total",
+    "===== 2 passed, 1 xpassed in 1.24s =====",
+    "===== 2 passed, 1 rerun in 1.24s =====",
+    "===== 2 passed, 1 passed in 1.24s =====",
+    "===== 2 passed, 1.5 failed in 1.24s =====",
+  ])("does not score an incomplete or ambiguous summary: %s", (log) => {
+    expect(parseTestLogSummary(log)).toBeNull();
+  });
+
   it("does not invent counts when no supported summary exists", () => {
     expect(parseTestLogSummary("Run tests\nAll steps completed.")).toBeNull();
   });
